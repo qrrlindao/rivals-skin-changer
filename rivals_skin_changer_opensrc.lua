@@ -14,10 +14,12 @@ local CFG = {
 local Players = game:GetService("Players")
 
 -- loaded = 0x130 was found at runtime by deriveLoaded on this build (log "module-loaded field moved: 150 -> 130"); heuristic, still re-derived if it stops matching
-local O = { children = 0x70, parent = 0x60, name = 0x68, primary = 0x240, scale = 0x12c, loaded = 0x130 }
+-- build version-a6be0dc9d0dd480e: scale moved 0x12c -> 0x134 (the only float slot in 0..0x400 that varies per weapon model in 0.01..100, 12 models; derived from probe, not confirmed against an API value). primary 0x240 reads 0 on 12 models and no slot in 0..0x400 points at a model descendant except 0x388 (class Model, not a part), so primary is UNRESOLVED and the swap at 0x240 is a no-op while it reads 0
+local O = { children = 0x70, parent = 0x60, name = 0x68, primary = 0x240, scale = 0x134, loaded = 0x130 }
 -- Luau layout, checked against raw dumps from rivals_skins_diag.txt (Roblox version-2c6fd5e09aaf4cfa):
 -- gcTT: GC object type tag is byte +1 (byte +0 is the mark byte); tMask: nodemask8 byte; tLsz: lsizenode byte (only used for 256+ node tables)
-local L = { gcTT = 1, strLen = 0x14, strText = 0x18, tMask = 7, tLsz = 4, tSizeArr = 8, tArr = 0x20, tNode = 0x28 }
+-- build version-a6be0dc9d0dd480e table layout, derived from two WeaponInventory table dumps (not confirmed with a table of known content): node pointer 0x28 -> 0x18 (hashless table points at an image-resident dummy node there), nodemask8 byte 7 -> 5, lsizenode byte 4 -> 7 (bytes 5/7 = 3/2 with lastfree@0xc = 4 nodes), sizearray@8 and array@0x20 unchanged
+local L = { gcTT = 1, strLen = 0x14, strText = 0x18, tMask = 5, tLsz = 7, tSizeArr = 8, tArr = 0x20, tNode = 0x18 }
 
 local S = {
     running = true,
