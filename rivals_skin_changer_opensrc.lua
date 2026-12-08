@@ -14,12 +14,13 @@ local CFG = {
 local Players = game:GetService("Players")
 
 -- loaded = 0x130 was found at runtime by deriveLoaded on this build (log "module-loaded field moved: 150 -> 130"); heuristic, still re-derived if it stops matching
--- build version-a6be0dc9d0dd480e: scale moved 0x12c -> 0x134 (the only float slot in 0..0x400 that varies per weapon model in 0.01..100, 12 models; derived from probe, not confirmed against an API value). primary 0x240 reads 0 on 12 models and no slot in 0..0x400 points at a model descendant except 0x388 (class Model, not a part), so primary is UNRESOLVED and the swap at 0x240 is a no-op while it reads 0
-local O = { children = 0x70, parent = 0x60, name = 0x68, primary = 0x240, scale = 0x134, loaded = 0x130 }
+-- build version-70bb79661b974de9: scale moved 0x134 -> 0x144 (the only float slot in 0x80..0x380 that varies per weapon model, same +0x10 shift as the other float slots; derived from probe, not confirmed against an API value). PRIMARY_SLOT stays off: no model slot holds a PrimaryPart, so the primary swap is skipped
+local O = { children = 0x70, parent = 0x60, name = 0x68, primary = 0x240, scale = 0x144, loaded = 0x130 }
+local PRIMARY_SLOT = false
 -- Luau layout, checked against raw dumps from rivals_skins_diag.txt (Roblox version-2c6fd5e09aaf4cfa):
 -- gcTT: GC object type tag is byte +1 (byte +0 is the mark byte); tMask: nodemask8 byte; tLsz: lsizenode byte (only used for 256+ node tables)
--- build version-a6be0dc9d0dd480e table layout, derived from two WeaponInventory table dumps (not confirmed with a table of known content): node pointer 0x28 -> 0x18 (hashless table points at an image-resident dummy node there), nodemask8 byte 7 -> 5, lsizenode byte 4 -> 7 (bytes 5/7 = 3/2 with lastfree@0xc = 4 nodes), sizearray@8 and array@0x20 unchanged
-local L = { gcTT = 1, strLen = 0x14, strText = 0x18, tMask = 5, tLsz = 7, tSizeArr = 8, tArr = 0x20, tNode = 0x18 }
+-- build version-70bb79661b974de9 table layout, derived from real game tables: node pointer 0x10, array pointer 0x18, nodemask8 byte 3, lsizenode byte 4, sizearray@8 (checked on 4 tables: node count = nodemask8+1 = lastfree@0xc or 2^lsizenode)
+local L = { gcTT = 1, strLen = 0x14, strText = 0x18, tMask = 3, tLsz = 4, tSizeArr = 8, tArr = 0x18, tNode = 0x10 }
 
 local S = {
     running = true,
@@ -311,7 +312,7 @@ local function swapContents(a, b)
     local pp = O.primary
     local pa0, pa1 = rp(a + pp), rp(a + pp + 8)
     local pb0, pb1 = rp(b + pp), rp(b + pp + 8)
-    if ptrOrZero(pa0) and ptrOrZero(pa1) and ptrOrZero(pb0) and ptrOrZero(pb1) then
+    if PRIMARY_SLOT and ptrOrZero(pa0) and ptrOrZero(pa1) and ptrOrZero(pb0) and ptrOrZero(pb1) then
         wp(a + pp, pb0)
         wp(a + pp + 8, pb1)
         wp(b + pp, pa0)
@@ -380,10 +381,10 @@ local function validateOffsets(r)
             local sc = memory_read("float", m + O.scale) or 0
             local p0, p1 = rp(m + O.primary), rp(m + O.primary + 8)
             local c0, c1 = rp(m + O.children), rp(m + O.children + 8)
-            if sc < 0.01 or sc > 100 or not ptrOrZero(p0) or not ptrOrZero(p1) or not okp(c0) or not ptrOrZero(c1) then
+            if sc < 0.01 or sc > 100 or (PRIMARY_SLOT and (not ptrOrZero(p0) or not ptrOrZero(p1))) or not okp(c0) or not ptrOrZero(c1) then
                 return false, "model " .. nameOf(m)
             end
-            if p0 ~= 0 then
+            if PRIMARY_SLOT and p0 ~= 0 then
                 local p = p0
                 local found = false
                 for _ = 1, 8 do
@@ -2247,34 +2248,87 @@ local function clearAll()
     savePicks()
 end
 
+-- extras: favorites and search (drawn in the script's own panel)
+local X = { favs = {}, query = "", favOnly = false, focus = false }
+local SEARCH_MAX = 22
+
+function X.saveFavs()
+    local t = {}
+    for s in pairs(X.favs) do t[#t + 1] = s end
+    table.sort(t)
+    pcall(writefile, CFG.dir .. "/favorites.txt", table.concat(t, "\n"))
+end
+
+function X.loadAll()
+    if not isfile(CFG.dir .. "/favorites.txt") then return end
+    local ok, text = pcall(readfile, CFG.dir .. "/favorites.txt")
+    if not ok or type(text) ~= "string" then return end
+    for line in string.gmatch(text, "[^\r\n]+") do X.favs[line] = true end
+    S.uiDirty = true
+end
+
+function X.toggleFav(name)
+    if not name or name == "(default)" then return end
+    if X.favs[name] then X.favs[name] = nil else X.favs[name] = true end
+    X.saveFavs()
+    S.uiDirty = true
+end
+
+function X.visibleSkins(sel, kind)
+    local out = { "(default)" }
+    local list
+    if kind then list = S.cos.lists[kind] else list = S.skinsByWeapon[sel] end
+    if not list then return out end
+    local q = X.query
+    local fav, rest = {}, {}
+    for i = 1, #list do
+        local s = list[i]
+        if s ~= sel then
+            local pass = true
+            if q ~= "" and not string.find(string.lower(s), q, 1, true) then pass = false end
+            if pass and X.favOnly and not X.favs[s] then pass = false end
+            if pass then
+                if X.favs[s] then fav[#fav + 1] = s else rest[#rest + 1] = s end
+            end
+        end
+    end
+    for i = 1, #fav do out[#out + 1] = fav[i] end
+    for i = 1, #rest do out[#out + 1] = rest[i] end
+    return out
+end
+
 local COL = {
     black = Color3.fromRGB(0, 0, 0),
-    edge = Color3.fromRGB(44, 44, 44),
-    bg = Color3.fromRGB(17, 17, 17),
-    box = Color3.fromRGB(22, 22, 22),
-    rowHover = Color3.fromRGB(30, 30, 30),
-    rowSel = Color3.fromRGB(35, 35, 35),
-    btn = Color3.fromRGB(28, 28, 28),
+    edge = Color3.fromRGB(36, 36, 36),
+    bg = Color3.fromRGB(14, 14, 14),
+    side = Color3.fromRGB(17, 17, 17),
+    box = Color3.fromRGB(17, 17, 17),
+    rowHover = Color3.fromRGB(27, 27, 27),
+    rowSel = Color3.fromRGB(34, 34, 34),
+    btn = Color3.fromRGB(27, 27, 27),
     btnHover = Color3.fromRGB(38, 38, 38),
-    bright = Color3.fromRGB(235, 235, 235),
-    text = Color3.fromRGB(190, 190, 190),
-    dim = Color3.fromRGB(105, 105, 105),
-    accent = Color3.fromRGB(154, 197, 39),
+    bright = Color3.fromRGB(234, 234, 234),
+    text = Color3.fromRGB(164, 164, 164),
+    dim = Color3.fromRGB(100, 100, 100),
+    accent = Color3.fromRGB(195, 129, 133),
     warn = Color3.fromRGB(206, 164, 62),
     bad = Color3.fromRGB(214, 86, 86),
 }
 
-local WIN_W, WIN_H = 600, 414
+local SIDE = 140
+local CX = SIDE + 10
+local WIN_W, WIN_H = 740, 414
+local STATUS_W = WIN_W - SIDE - 36
 local ROWS = CFG.rows
 local ROW_H = 18
 local BOX_Y = 56
 local LIST_Y = BOX_Y + 22
 local BOX_H = 22 + ROWS * ROW_H + 4
-local LEFT_X, LEFT_W = 10, 190
-local RIGHT_X, RIGHT_W = 208, 382
+local LEFT_X, LEFT_W = SIDE + 10, 190
+local RIGHT_X, RIGHT_W = SIDE + 10 + 190 + 8, 382
 local CHAR_W = 7
 
-local function mkSquare(rx, ry, w, h, color, z)
+local function mkSquare(rx, ry, w, h, color, z, corner)
     local d = Drawing.new("Square")
     d.Filled = true
     d.Color = color
@@ -2282,6 +2336,7 @@ local function mkSquare(rx, ry, w, h, color, z)
     d.Transparency = 1
     d.ZIndex = z or 50
     d.Visible = false
+    if corner then pcall(function() d.Corner = corner end) end
     local it = { d = d, rx = rx, ry = ry, w = w, h = h, show = true, vis = false, color = color, placed = false }
     UI.items[#UI.items + 1] = it
     return it
@@ -2346,27 +2401,33 @@ end
 local function boxButton(rx, ry, label, fn)
     local w = #label * CHAR_W + 20
     local b = { rx = rx, ry = ry, w = w, h = 20, fn = fn, on = true, boxed = true }
-    b.edge = mkSquare(rx, ry, w, 20, COL.edge, 52)
-    b.sq = mkSquare(rx + 1, ry + 1, w - 2, 18, COL.btn, 53)
+    b.edge = mkSquare(rx, ry, w, 20, COL.edge, 52, 6)
+    b.sq = mkSquare(rx + 1, ry + 1, w - 2, 18, COL.btn, 53, 5)
     b.tx = mkText(rx + 10, ry + 3, label, COL.text)
     UI.buttons[#UI.buttons + 1] = b
     return b
 end
 
-local function makeRow(x, w, i, fn)
+local function makeRow(x, w, i, fn, starFn)
     local y = LIST_Y + (i - 1) * ROW_H
-    local b = { rx = x + 1, ry = y, w = w - 2, h = ROW_H, fn = fn, on = false, right = x + w - 10, textW = w - 20 }
-    b.sq = mkSquare(x + 1, y, w - 2, ROW_H, COL.rowHover, 53)
-    b.bar = mkSquare(x + 1, y, 2, ROW_H, COL.accent, 54)
-    b.tx = mkText(x + 10, y + 2, "", COL.text)
+    local tx0 = starFn and 22 or 10
+    local b = { rx = x + 1, ry = y, w = w - 2, h = ROW_H, fn = fn, on = false, right = x + w - 10, textW = w - 10 - tx0 }
+    b.sq = mkSquare(x + 1, y, w - 2, ROW_H, COL.rowHover, 53, 4)
+    b.bar = mkSquare(x + 1, y + 3, 2, ROW_H - 6, COL.accent, 54, 1)
+    b.tx = mkText(x + tx0, y + 2, "", COL.text)
     b.mark = mkText(x + w - 40, y + 2, "", COL.dim)
+    if starFn then
+        b.star = mkText(x + 8, y + 2, "*", COL.dim)
+        b.starBtn = { rx = x + 1, ry = y, w = 18, h = ROW_H, fn = starFn, on = false }
+        UI.buttons[#UI.buttons + 1] = b.starBtn
+    end
     UI.buttons[#UI.buttons + 1] = b
     return b
 end
 
 local function makeBox(x, w)
-    mkSquare(x, BOX_Y, w, BOX_H, COL.edge, 51)
-    mkSquare(x + 1, BOX_Y + 1, w - 2, BOX_H - 2, COL.box, 52)
+    mkSquare(x, BOX_Y, w, BOX_H, COL.edge, 51, 6)
+    mkSquare(x + 1, BOX_Y + 1, w - 2, BOX_H - 2, COL.box, 52, 5)
     mkSquare(x + 1, BOX_Y + 19, w - 2, 1, COL.edge, 53)
 end
 
@@ -2381,21 +2442,23 @@ local function buildUI()
     UI.hover = nil
     UI.boxed = {}
 
-    mkSquare(0, 0, WIN_W, WIN_H, COL.black, 48)
-    mkSquare(1, 1, WIN_W - 2, WIN_H - 2, COL.edge, 49)
-    mkSquare(2, 2, WIN_W - 4, WIN_H - 4, COL.bg, 50)
-    mkSquare(2, 2, WIN_W - 4, 2, COL.accent, 51)
+    mkSquare(0, 0, WIN_W, WIN_H, COL.black, 48, 8)
+    mkSquare(1, 1, WIN_W - 2, WIN_H - 2, COL.edge, 49, 7)
+    mkSquare(2, 2, WIN_W - 4, WIN_H - 4, COL.bg, 50, 6)
+    mkSquare(2, 2, SIDE - 2, WIN_H - 4, COL.side, 51, 6)
+    mkSquare(SIDE, 10, 1, WIN_H - 20, COL.edge, 52)
 
-    mkText(12, 12, "rivals", COL.bright)
-    mkText(12 + 7 * CHAR_W, 12, "skinchanger", COL.accent)
+    mkText(16, 14, "rivals", COL.bright)
+    mkText(16, 30, "skinchanger", COL.accent)
+    mkText(16, 52, "menu", COL.dim)
 
     UI.modes = {}
     local modes = { { "skins", "All" }, { "charms", "Charms" }, { "finishers", "Finishers" } }
-    local mx = WIN_W - 12
-    for i = #modes, 1, -1 do
+    for i = 1, #modes do
         local label, cat = modes[i][1], modes[i][2]
-        mx -= #label * CHAR_W
-        local b = textButton(mx, 12, label, function()
+        local ry = 72 + (i - 1) * 28
+        local b = { rx = 6, ry = ry, w = SIDE - 12, h = 24, on = true, label = label, cat = cat }
+        b.fn = function()
             local before = uiKind()
             UI.cat = cat
             if uiKind() ~= before then
@@ -2404,15 +2467,16 @@ local function buildUI()
                 UI.wpage = 1
             end
             S.uiDirty = true
-        end)
-        b.cat = cat
-        b.line = mkSquare(mx, 27, #label * CHAR_W, 1, COL.accent, 52)
+        end
+        b.sq = mkSquare(6, ry, SIDE - 12, 24, COL.rowSel, 53, 5)
+        b.line = mkSquare(6, ry + 4, 3, 16, COL.accent, 54, 1)
+        b.tx = mkText(20, ry + 5, label, COL.dim)
+        UI.buttons[#UI.buttons + 1] = b
         UI.modes[#UI.modes + 1] = b
-        mx -= 16
     end
 
     UI.filters = {}
-    local fx = 12
+    local fx = CX
     for i = 1, 8 do
         local name = CATEGORIES[i]
         local label = string.lower(name)
@@ -2425,7 +2489,7 @@ local function buildUI()
         UI.filters[i] = b
         fx += #label * CHAR_W + 14
     end
-    UI.hint = mkText(12, 36, "", COL.dim)
+    UI.hint = mkText(CX, 36, "", COL.dim)
 
     makeBox(LEFT_X, LEFT_W)
     makeBox(RIGHT_X, RIGHT_W)
@@ -2479,19 +2543,37 @@ local function buildUI()
             if s and UI.wsel then
                 choose(UI.wsel, s, false)
             end
+        end, function()
+            X.toggleFav(UI.slist[(UI.spage - 1) * ROWS + i])
         end)
     end
 
     local by = BOX_Y + BOX_H + 10
-    UI.enable = { rx = 10, ry = by, w = 11 + 8 + 7 * CHAR_W, h = 20, on = true, fn = function()
+    UI.enable = { rx = CX, ry = by, w = 11 + 8 + 7 * CHAR_W, h = 20, on = true, fn = function()
         S.enabled = not S.enabled
         S.uiDirty = true
     end }
-    mkSquare(10, by + 4, 11, 11, COL.edge, 52)
-    mkSquare(11, by + 5, 9, 9, COL.box, 53)
-    UI.enable.fill = mkSquare(12, by + 6, 7, 7, COL.accent, 54)
-    UI.enable.tx = mkText(10 + 11 + 8, by + 3, "enabled", COL.text)
+    mkSquare(CX, by + 4, 11, 11, COL.edge, 52, 3)
+    mkSquare(CX + 1, by + 5, 9, 9, COL.box, 53, 2)
+    UI.enable.fill = mkSquare(CX + 2, by + 6, 7, 7, COL.accent, 54, 2)
+    UI.enable.tx = mkText(CX + 11 + 8, by + 3, "enabled", COL.text)
     UI.buttons[#UI.buttons + 1] = UI.enable
+
+    local sx = CX + 14 + 8 + 7 * CHAR_W + 16
+    UI.search = { rx = sx, ry = by, w = 190, h = 20, on = true, fn = function()
+        X.focus = true
+        S.uiDirty = true
+    end }
+    UI.searchEdge = mkSquare(sx, by, 190, 20, COL.edge, 52, 6)
+    mkSquare(sx + 1, by + 1, 188, 18, COL.btn, 53, 5)
+    UI.searchTx = mkText(sx + 8, by + 3, "", COL.dim)
+    UI.buttons[#UI.buttons + 1] = UI.search
+    UI.favBtn = boxButton(sx + 190 + 6, by, "favs", function()
+        X.favOnly = not X.favOnly
+        UI.spage = 1
+        S.uiDirty = true
+    end)
+    UI.boxed[#UI.boxed + 1] = UI.favBtn
 
     local labels = {
         { "clear all", function() clearAll() end },
@@ -2505,10 +2587,10 @@ local function buildUI()
         bx -= 6
     end
 
-    mkSquare(10, by + 30, WIN_W - 20, 1, COL.edge, 51)
-    UI.dot = mkSquare(12, by + 43, 5, 5, COL.accent, 52)
-    UI.status1 = mkText(24, by + 38, "", COL.text)
-    UI.status2 = mkText(24, by + 53, "", COL.text)
+    mkSquare(CX, by + 30, WIN_W - CX - 10, 1, COL.edge, 51)
+    UI.dot = mkSquare(CX + 2, by + 43, 5, 5, COL.accent, 52, 2)
+    UI.status1 = mkText(CX + 14, by + 38, "", COL.text)
+    UI.status2 = mkText(CX + 14, by + 53, "", COL.text)
 
     local cam = workspace.CurrentCamera
     local vs = cam and cam.ViewportSize
@@ -2568,6 +2650,8 @@ local function refreshUI()
         local active = (b.cat == "All" and kind == nil) or b.cat == UI.cat
         setColor(b.tx, active and COL.bright or (UI.hover == b and COL.text or COL.dim))
         setShow(b.line, active)
+        setShow(b.sq, active or UI.hover == b)
+        setColor(b.sq, active and COL.rowSel or COL.rowHover)
     end
     for i = 1, #UI.filters do
         local b = UI.filters[i]
@@ -2610,17 +2694,8 @@ local function refreshUI()
     stylePager(UI.wpager, UI.wpage, wpages)
 
     local sel = UI.wsel
-    local sl = {}
-    if sel then
-        sl[1] = "(default)"
-        local list = S.skinsByWeapon[sel]
-        if kind then list = S.cos.lists[kind] end
-        if list then
-            for i = 1, #list do
-                if list[i] ~= sel then sl[#sl + 1] = list[i] end
-            end
-        end
-    end
+    local sl = sel and X.visibleSkins(sel, kind) or {}
+    local filt = (X.query ~= "" or X.favOnly) and "  [filtered]" or ""
     UI.slist = sl
     local spages = math.max(1, math.ceil(#sl / ROWS))
     UI.spage = math.clamp(UI.spage, 1, spages)
@@ -2635,9 +2710,9 @@ local function refreshUI()
     elseif sel then
         local eq = S.equipped[sel]
         local eqText = eq == nil and "hold it once" or (eq == "" and "default" or eq)
-        setText(UI.rightHead, fit("skin  /  equipped: " .. string.lower(eqText), headW))
+        setText(UI.rightHead, fit("skin  /  equipped: " .. string.lower(eqText) .. filt, headW))
     else
-        setText(UI.rightHead, "skin")
+        setText(UI.rightHead, "skin" .. filt)
     end
 
     for i = 1, ROWS do
@@ -2648,6 +2723,10 @@ local function refreshUI()
         local chosen = s ~= nil and ((s == "(default)" and d == nil) or s == d)
         local hover = UI.hover == row
         styleRow(row, s ~= nil, hover, chosen, chosen and COL.bright or COL.text)
+        local showStar = s ~= nil and s ~= "(default)"
+        row.starBtn.on = showStar
+        setShow(row.star, showStar)
+        if showStar then setColor(row.star, X.favs[s] and COL.accent or COL.dim) end
         if s then
             local mark, color = "", COL.accent
             if s ~= "(default)" and s == d then
@@ -2683,6 +2762,18 @@ local function refreshUI()
             setText(row.tx, fit(s, row.textW - (#mark > 0 and (#mark + 1) * CHAR_W or 0)))
         end
     end
+    do
+        local txt
+        if X.query ~= "" or X.focus then
+            txt = "/ " .. X.query .. (X.focus and "_" or "")
+        else
+            txt = "search"
+        end
+        setText(UI.searchTx, txt)
+        setColor(UI.searchTx, X.focus and COL.bright or (X.query ~= "" and COL.text or COL.dim))
+        setColor(UI.searchEdge, X.focus and COL.accent or COL.edge)
+        setColor(UI.favBtn.tx, X.favOnly and COL.accent or COL.text)
+    end
     stylePager(UI.spager, UI.spage, spages)
 
     setShow(UI.enable.fill, S.enabled)
@@ -2694,7 +2785,7 @@ local function refreshUI()
     end
 
     local st = S.status or ""
-    local max = math.floor((WIN_W - 36) / CHAR_W)
+    local max = math.floor(STATUS_W / CHAR_W)
     local a, b = st, ""
     if #st > max then
         local cut = max
@@ -2705,7 +2796,7 @@ local function refreshUI()
             end
         end
         a = string.sub(st, 1, cut)
-        b = fit(string.sub(st, cut + 1), WIN_W - 36)
+        b = fit(string.sub(st, cut + 1), STATUS_W)
     end
     setText(UI.status1, a)
     setText(UI.status2, b)
@@ -2757,6 +2848,7 @@ local function uiLoop()
             local toggled = edge(CFG.toggleKey)
             if toggled and active then
                 UI.open = not UI.open
+                X.focus = false
                 S.uiDirty = true
             end
             local mdown = ismouse1pressed() == true
@@ -2784,7 +2876,31 @@ local function uiLoop()
                     end
                 end
 
+                if X.focus then
+                    local before = X.query
+                    for vk = 0x41, 0x5A do
+                        if edge(vk) and #X.query < SEARCH_MAX then X.query = X.query .. string.char(vk + 32) end
+                    end
+                    for vk = 0x30, 0x39 do
+                        if edge(vk) and #X.query < SEARCH_MAX then X.query = X.query .. string.char(vk) end
+                    end
+                    if edge(0x20) and X.query ~= "" and #X.query < SEARCH_MAX then X.query = X.query .. " " end
+                    if edge(0x08) and #X.query > 0 then X.query = string.sub(X.query, 1, -2) end
+                    if edge(0x0D) or edge(0x1B) then
+                        X.focus = false
+                        S.uiDirty = true
+                    end
+                    if X.query ~= before then
+                        UI.spage = 1
+                        S.uiDirty = true
+                    end
+                end
+
                 if mdown and not prevDown and not locked then
+                    if X.focus and hover ~= UI.search then
+                        X.focus = false
+                        S.uiDirty = true
+                    end
                     if hover then
                         hover.fn()
                     elseif lx >= 0 and lx <= WIN_W and ly >= 0 and ly <= 30 then
@@ -2847,6 +2963,7 @@ task.spawn(function()
     pcall(makefolder, CFG.dir)
     loadPicks()
     loadCos()
+    pcall(X.loadAll)
     while S.running and not S.stopReq do
         S.inTick = true
         sliceAt = os.clock()
