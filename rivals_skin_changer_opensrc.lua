@@ -17,10 +17,11 @@ local Players = game:GetService("Players")
 -- build version-70bb79661b974de9: scale moved 0x134 -> 0x144 (the only float slot in 0x80..0x380 that varies per weapon model, same +0x10 shift as the other float slots; derived from probe, not confirmed against an API value). PRIMARY_SLOT stays off: no model slot holds a PrimaryPart, so the primary swap is skipped
 local O = { children = 0x70, parent = 0x60, name = 0x68, primary = 0x240, scale = 0x144, loaded = 0x130 }
 local PRIMARY_SLOT = false
--- Luau layout, checked against raw dumps from rivals_skins_diag.txt (Roblox version-2c6fd5e09aaf4cfa):
--- gcTT: GC object type tag is byte +1 (byte +0 is the mark byte); tMask: nodemask8 byte; tLsz: lsizenode byte (only used for 256+ node tables)
--- build version-70bb79661b974de9 table layout, derived from real game tables: node pointer 0x10, array pointer 0x18, nodemask8 byte 3, lsizenode byte 4, sizearray@8 (checked on 4 tables: node count = nodemask8+1 = lastfree@0xc or 2^lsizenode)
-local L = { gcTT = 1, strLen = 0x14, strText = 0x18, tMask = 3, tLsz = 4, tSizeArr = 8, tArr = 0x18, tNode = 0x10 }
+-- Luau layout. gcTT, strLen, strText, tLsz and tMask come from the getgc probe in the 2026-12-16 diag (Roblox build not recorded there).
+-- They are byte offsets inside a GC object. tNode and tArr start unset (nil) and are confirmed against live tables before use.
+local L = { gcTT = 0, strLen = 0x14, strText = 0x18, tLsz = 4, tMask = 5, tSizeArr = 8, tArr = nil, tNode = nil }
+local NODE_OFFSETS = { 0x20, 0x10, 0x18, 0x28 }
+local ARRAY_OFFSETS = { 0x28, 0x18, 0x10, 0x20 }
 
 local S = {
     running = true,
@@ -75,7 +76,7 @@ S.cos = {
     retry = {},
 }
 local Defs = {}
-local UI = { items = {}, buttons = {}, x = 240, y = 120, open = true }
+local UI = { items = {}, buttons = {}, x = 240, y = 120, open = true, accentItems = {}, kbSkin = 1, kbWpn = 1, kbFocus = "skin", kbShow = false, tipName = nil, wPages = 1, sPages = 1, rowsVis = 14, bottomItems = {}, bottomBtns = {}, winH = 432 }
 
 local function log(fmt, ...)
     local ok, msg = pcall(string.format, fmt, ...)
@@ -150,21 +151,9 @@ local function gctt(p)
 end
 
 local function tlsz(t)
-    local m = rb(t + L.tMask)
-    if m == 0 then return 0 end
-    if m < 255 then
-        local n = m + 1
-        local lsz = 0
-        while n > 1 do
-            if n % 2 ~= 0 then return nil end
-            n = n / 2
-            lsz += 1
-        end
-        return lsz
-    end
     local v = rb(t + L.tLsz)
-    if v >= 8 and v <= 10 then return v end
-    return nil
+    if v > 10 or rb(t + L.tMask) ~= math.min(2 ^ v - 1, 255) then return nil end
+    return v
 end
 
 local function bytes(a, n)
@@ -1436,9 +1425,9 @@ local function tstr(p)
 end
 
 local function tfind(t, key)
-    if not okp(t) then return nil end
+    if not L.tNode or not okp(t) then return nil end
     local lsz = tlsz(t)
-    if not lsz or lsz > 10 then return nil end
+    if not lsz then return nil end
     local node = rp(t + L.tNode)
     if not okp(node) then return nil end
     for i = 0, 2 ^ lsz - 1 do
@@ -1466,7 +1455,21 @@ local function tfindTable(t, key)
     return v
 end
 
+function Defs.calibrate(t, key)
+    if L.tNode then return tfind(t, key) ~= nil end
+    for _, off in ipairs(NODE_OFFSETS) do
+        L.tNode = off
+        if tfind(t, key) then
+            log("table node pointer confirmed at +0x%x (key %s)", off, key)
+            return true
+        end
+    end
+    L.tNode = nil
+    return false
+end
+
 local function keysOf(t)
+    if not L.tNode then return "" end
     local lsz = tlsz(t)
     local node = rp(t + L.tNode)
     local names = {}
@@ -1498,7 +1501,7 @@ function Defs.slots(name)
             if okp(kp) and gctt(kp) == ktt and tstr(kp) == name then
                 local val = rp(node)
                 local vtt = rb(node + 12) % 16
-                if okp(val) and vtt ~= ktt and gctt(val) == vtt and tfind(val, "Image") then
+                if okp(val) and vtt ~= ktt and gctt(val) == vtt and Defs.calibrate(val, "Image") then
                     local kind = 1
                     if tfind(val, "Animations") then kind += 2 end
                     if tfind(val, "Rarity") then kind += 4 end
@@ -1776,7 +1779,7 @@ local Inv = { list = 0, searchedAt = -1000, wait = 30, suspect = false, ok = fal
 
 local function readEntries()
     local list = Inv.list
-    if not okp(list) then return nil end
+    if not okp(list) or not L.tArr then return nil end
     local n = ru32(list + L.tSizeArr)
     local arr = rp(list + L.tArr)
     if n == 0 or n > 512 or not okp(arr) then return nil end
@@ -1799,6 +1802,25 @@ local function readEntries()
     return out
 end
 
+local function calibrateArray(list)
+    if L.tArr then return end
+    local tt = gctt(list)
+    for _, off in ipairs(ARRAY_OFFSETS) do
+        local arr = rp(list + off)
+        if okp(arr) and arr % 8 == 0 and rb(arr + 12) % 16 == tt then
+            local entry = rp(arr)
+            if okp(entry) and gctt(entry) == tt and Defs.calibrate(entry, "Name") then
+                L.tArr = off
+                if readEntries() then
+                    log("table array pointer confirmed at +0x%x", off)
+                    return
+                end
+                L.tArr = nil
+            end
+        end
+    end
+end
+
 local function findInventory()
     Inv.list = 0
     strCache = {}
@@ -1813,6 +1835,7 @@ local function findInventory()
             local vtt = rb(node + 12) % 16
             if okp(kp) and tstr(kp) == "WeaponInventory" and okp(val) and gctt(val) == vtt and vtt ~= rb(node + 28) % 16 then
                 Inv.list = val
+                calibrateArray(val)
                 if readEntries() then return true end
             end
         end
@@ -2053,6 +2076,7 @@ local function tick()
             task.wait(0.05)
             local n = Defs.harvestOwners(seed)
             log("skin list read from %s: %d entries", seed, n)
+            S.harvestFailed = n == 0
             if n > 0 then
                 if unknown > 0 then
                     for i = 1, #S.skins do
@@ -2068,7 +2092,13 @@ local function tick()
             end
             first = true
         end
-        if first then setStatus(true, "%d weapons, %d skins - pick a weapon, then a skin", #S.weapons, #S.skins) end
+        if first then
+            if S.harvestFailed then
+                setStatus(false, "skin list unreadable on this build - send the log")
+            else
+                setStatus(true, "%d weapons, %d skins - pick a weapon, then a skin", #S.weapons, #S.skins)
+            end
+        end
     end
 
     local force = false
@@ -2249,7 +2279,7 @@ local function clearAll()
 end
 
 -- extras: favorites and search (drawn in the script's own panel)
-local X = { favs = {}, query = "", favOnly = false, focus = false }
+local X = { favs = {}, query = "", favOnly = false, focus = false, favVer = 0 }
 local SEARCH_MAX = 22
 
 function X.saveFavs()
@@ -2264,14 +2294,28 @@ function X.loadAll()
     local ok, text = pcall(readfile, CFG.dir .. "/favorites.txt")
     if not ok or type(text) ~= "string" then return end
     for line in string.gmatch(text, "[^\r\n]+") do X.favs[line] = true end
+    X.favVer += 1
     S.uiDirty = true
 end
 
 function X.toggleFav(name)
     if not name or name == "(default)" then return end
     if X.favs[name] then X.favs[name] = nil else X.favs[name] = true end
+    X.favVer += 1
     X.saveFavs()
     S.uiDirty = true
+end
+
+local function fuzzyMatch(s, q)
+    if q == "" then return true end
+    local j = 1
+    for i = 1, #s do
+        if string.sub(s, i, i) == string.sub(q, j, j) then
+            j += 1
+            if j > #q then return true end
+        end
+    end
+    return false
 end
 
 function X.visibleSkins(sel, kind)
@@ -2280,20 +2324,27 @@ function X.visibleSkins(sel, kind)
     if kind then list = S.cos.lists[kind] else list = S.skinsByWeapon[sel] end
     if not list then return out end
     local q = X.query
-    local fav, rest = {}, {}
+    local qf = string.gsub(q, " ", "")
+    local dsel = kind and S.cos.desired[kind][sel] or S.desired[sel]
+    local fav, applied, rest, fuzzy = {}, {}, {}, {}
     for i = 1, #list do
         local s = list[i]
         if s ~= sel then
-            local pass = true
-            if q ~= "" and not string.find(string.lower(s), q, 1, true) then pass = false end
-            if pass and X.favOnly and not X.favs[s] then pass = false end
-            if pass then
-                if X.favs[s] then fav[#fav + 1] = s else rest[#rest + 1] = s end
+            if X.favOnly and not X.favs[s] then
+                -- filtered out
+            elseif q ~= "" and string.find(string.lower(s), q, 1, true) then
+                if X.favs[s] then fav[#fav + 1] = s elseif s == dsel then applied[#applied + 1] = s else rest[#rest + 1] = s end
+            elseif qf ~= "" and fuzzyMatch(string.lower(s), qf) then
+                fuzzy[#fuzzy + 1] = s
+            elseif q == "" then
+                if X.favs[s] then fav[#fav + 1] = s elseif s == dsel then applied[#applied + 1] = s else rest[#rest + 1] = s end
             end
         end
     end
     for i = 1, #fav do out[#out + 1] = fav[i] end
+    for i = 1, #applied do out[#out + 1] = applied[i] end
     for i = 1, #rest do out[#out + 1] = rest[i] end
+    for i = 1, #fuzzy do out[#out + 1] = fuzzy[i] end
     return out
 end
 
@@ -2315,11 +2366,51 @@ local COL = {
     bad = Color3.fromRGB(214, 86, 86),
 }
 
+local ACCENTS = {
+    Color3.fromRGB(195, 129, 133),
+    Color3.fromRGB(94, 196, 220),
+    Color3.fromRGB(150, 210, 90),
+    Color3.fromRGB(230, 180, 80),
+    Color3.fromRGB(170, 130, 240),
+}
+S.accentIdx = 1
+
+local function saveUI()
+    pcall(writefile, CFG.dir .. "/ui.txt", string.format("%d %d %d %d 0 %d %d", UI.x, UI.y, S.accentIdx or 1, UI.open and 1 or 0, UI.sortApplied and 1 or 0, UI.rowsVis or CFG.rows))
+end
+
+local function loadUI()
+    if not isfile(CFG.dir .. "/ui.txt") then return nil end
+    local ok, text = pcall(readfile, CFG.dir .. "/ui.txt")
+    if not ok or type(text) ~= "string" then return nil end
+    local v = {}
+    for n in string.gmatch(text, "%-?%d+") do v[#v + 1] = tonumber(n) end
+    if #v < 2 then return nil end
+    local idx = math.clamp(v[3] or 1, 1, #ACCENTS)
+    S.accentIdx = idx
+    COL.accent = ACCENTS[idx]
+    return { x = v[1], y = v[2], open = v[4] == 1, sortApplied = v[6] == 1, rowsVis = math.clamp(v[7] or 14, 8, 22) }
+end
+
+local function setAccent(idx)
+    idx = math.clamp(idx, 1, #ACCENTS)
+    S.accentIdx = idx
+    COL.accent = ACCENTS[idx]
+    for i = 1, #UI.accentItems do
+        local it = UI.accentItems[i]
+        it.color = COL.accent
+        it.d.Color = COL.accent
+    end
+    S.uiDirty = true
+    saveUI()
+end
+
 local SIDE = 140
 local CX = SIDE + 10
-local WIN_W, WIN_H = 740, 414
+local WIN_W, WIN_H = 740, 432
 local STATUS_W = WIN_W - SIDE - 36
 local ROWS = CFG.rows
+local MAXROWS = 22
 local ROW_H = 18
 local BOX_Y = 56
 local LIST_Y = BOX_Y + 22
@@ -2339,6 +2430,7 @@ local function mkSquare(rx, ry, w, h, color, z, corner)
     if corner then pcall(function() d.Corner = corner end) end
     local it = { d = d, rx = rx, ry = ry, w = w, h = h, show = true, vis = false, color = color, placed = false }
     UI.items[#UI.items + 1] = it
+    if color == COL.accent then UI.accentItems[#UI.accentItems + 1] = it end
     return it
 end
 
@@ -2346,6 +2438,7 @@ local function mkText(rx, ry, text, color)
     local d = Drawing.new("Text")
     d.Text = text
     d.Size = 13
+    pcall(function() d.FontSize = 13 end)
     d.Font = Drawing.Fonts and Drawing.Fonts.UI or 0
     d.Color = color
     d.Outline = false
@@ -2355,6 +2448,7 @@ local function mkText(rx, ry, text, color)
     d.Visible = false
     local it = { d = d, rx = rx, ry = ry, show = true, vis = false, color = color, text = text, placed = false }
     UI.items[#UI.items + 1] = it
+    if color == COL.accent then UI.accentItems[#UI.accentItems + 1] = it end
     return it
 end
 
@@ -2408,10 +2502,10 @@ local function boxButton(rx, ry, label, fn)
     return b
 end
 
-local function makeRow(x, w, i, fn, starFn)
+local function makeRow(x, w, i, fn, starFn, kind)
     local y = LIST_Y + (i - 1) * ROW_H
     local tx0 = starFn and 22 or 10
-    local b = { rx = x + 1, ry = y, w = w - 2, h = ROW_H, fn = fn, on = false, right = x + w - 10, textW = w - 10 - tx0 }
+    local b = { rx = x + 1, ry = y, w = w - 2, h = ROW_H, fn = fn, on = false, right = x + w - 10, textW = w - 10 - tx0, rowKind = kind, fullName = nil }
     b.sq = mkSquare(x + 1, y, w - 2, ROW_H, COL.rowHover, 53, 4)
     b.bar = mkSquare(x + 1, y + 3, 2, ROW_H - 6, COL.accent, 54, 1)
     b.tx = mkText(x + tx0, y + 2, "", COL.text)
@@ -2426,9 +2520,68 @@ local function makeRow(x, w, i, fn, starFn)
 end
 
 local function makeBox(x, w)
-    mkSquare(x, BOX_Y, w, BOX_H, COL.edge, 51, 6)
-    mkSquare(x + 1, BOX_Y + 1, w - 2, BOX_H - 2, COL.box, 52, 5)
-    mkSquare(x + 1, BOX_Y + 19, w - 2, 1, COL.edge, 53)
+    local edge = mkSquare(x, BOX_Y, w, BOX_H, COL.edge, 51, 6)
+    local bg = mkSquare(x + 1, BOX_Y + 1, w - 2, BOX_H - 2, COL.box, 52, 5)
+    local line = mkSquare(x + 1, BOX_Y + 19, w - 2, 1, COL.edge, 53)
+    return { edge = edge, bg = bg, line = line, w = w }
+end
+
+local function applyResize()
+    UI.rowsVis = math.clamp(UI.rowsVis or CFG.rows, 8, MAXROWS)
+    local boxH = 22 + UI.rowsVis * ROW_H + 4
+    local by = BOX_Y + boxH + 10
+    local baseBy = UI.by0 or by
+    local delta = by - baseBy
+    for i = 1, #UI.bottomItems do
+        local it = UI.bottomItems[i]
+        local ny = (it._baseRy or it.ry) + delta
+        if it.ry ~= ny then
+            it.ry = ny
+            it.placed = false
+        end
+    end
+    for i = 1, #UI.bottomBtns do
+        local b = UI.bottomBtns[i]
+        b.ry = (b._baseRy or b.ry) + delta
+    end
+    for _, box in ipairs({ UI.lbox, UI.rbox }) do
+        if box then
+            box.edge.h = boxH
+            box.edge.d.Size = Vector2.new(box.w, boxH)
+            box.bg.h = boxH - 2
+            box.bg.d.Size = Vector2.new(box.w - 2, boxH - 2)
+        end
+    end
+    local winH = by + 92
+    UI.winH = winH
+    if UI.winBlack then
+        UI.winBlack.h = winH
+        UI.winBlack.d.Size = Vector2.new(WIN_W, winH)
+        UI.winEdge.h = winH - 2
+        UI.winEdge.d.Size = Vector2.new(WIN_W - 2, winH - 2)
+        UI.winBg.h = winH - 4
+        UI.winBg.d.Size = Vector2.new(WIN_W - 4, winH - 4)
+        UI.winSide.h = winH - 4
+        UI.winSide.d.Size = Vector2.new(SIDE - 2, winH - 4)
+        UI.winDiv.h = winH - 20
+        UI.winDiv.d.Size = Vector2.new(1, winH - 20)
+    end
+    local listH = UI.rowsVis * ROW_H
+    for _, tr in ipairs({ UI.wTrack, UI.sTrack }) do
+        if tr and tr.h ~= listH then
+            tr.h = listH
+            tr.d.Size = Vector2.new(tr.w, listH)
+        end
+    end
+    if UI.rsz then
+        UI.rsz.rx, UI.rsz.ry = WIN_W - 14, winH - 14
+        UI.rsz.placed = false
+        UI.rszIn.rx, UI.rszIn.ry = WIN_W - 11, winH - 11
+        UI.rszIn.placed = false
+        UI.rszBtn.rx, UI.rszBtn.ry = WIN_W - 14, winH - 14
+        setColor(UI.rsz, UI.hover == UI.rszBtn and COL.accent or COL.edge)
+    end
+    S.uiDirty = true
 end
 
 local function buildUI()
@@ -2442,11 +2595,18 @@ local function buildUI()
     UI.hover = nil
     UI.boxed = {}
 
-    mkSquare(0, 0, WIN_W, WIN_H, COL.black, 48, 8)
-    mkSquare(1, 1, WIN_W - 2, WIN_H - 2, COL.edge, 49, 7)
-    mkSquare(2, 2, WIN_W - 4, WIN_H - 4, COL.bg, 50, 6)
-    mkSquare(2, 2, SIDE - 2, WIN_H - 4, COL.side, 51, 6)
-    mkSquare(SIDE, 10, 1, WIN_H - 20, COL.edge, 52)
+    local saved = loadUI()
+    if saved then
+        UI.sortApplied = saved.sortApplied == true
+        UI.rowsVis = saved.rowsVis or CFG.rows
+    end
+
+    UI.winBlack = mkSquare(0, 0, WIN_W, WIN_H, COL.black, 48, 8)
+    UI.winEdge = mkSquare(1, 1, WIN_W - 2, WIN_H - 2, COL.edge, 49, 7)
+    UI.winBg = mkSquare(2, 2, WIN_W - 4, WIN_H - 4, COL.bg, 50, 6)
+    UI.winSide = mkSquare(2, 2, SIDE - 2, WIN_H - 4, COL.side, 51, 6)
+    UI.winDiv = mkSquare(SIDE, 10, 1, WIN_H - 20, COL.edge, 52)
+    UI.winH = WIN_H
 
     mkText(16, 14, "rivals", COL.bright)
     mkText(16, 30, "skinchanger", COL.accent)
@@ -2463,8 +2623,7 @@ local function buildUI()
             UI.cat = cat
             if uiKind() ~= before then
                 UI.wsel = nil
-                UI.spage = 1
-                UI.wpage = 1
+                UI.pickFirst = true
             end
             S.uiDirty = true
         end
@@ -2475,14 +2634,35 @@ local function buildUI()
         UI.modes[#UI.modes + 1] = b
     end
 
+    mkText(16, 172, "accent", COL.dim)
+    UI.swatches = {}
+    for i = 1, #ACCENTS do
+        local sx = 16 + ((i - 1) % 3) * 28
+        local sy = 190 + math.floor((i - 1) / 3) * 22
+        local idx = i
+        local b = { rx = sx, ry = sy, w = 22, h = 16, on = true, fn = function() setAccent(idx) end }
+        b.sq = mkSquare(sx, sy, 22, 16, ACCENTS[i], 53, 4)
+        if ACCENTS[i] == COL.accent then UI.accentItems[#UI.accentItems] = nil end
+        UI.buttons[#UI.buttons + 1] = b
+        UI.swatches[i] = b
+    end
+
+    UI.sortBtn = textButton(16, 246, "applied 1st", function()
+        UI.sortApplied = not UI.sortApplied
+        UI.wpage = 1
+        S.uiDirty = true
+        saveUI()
+    end)
     UI.filters = {}
     local fx = CX
     for i = 1, 8 do
         local name = CATEGORIES[i]
         local label = string.lower(name)
         local b = textButton(fx, 36, label, function()
-            UI.cat = name
-            UI.wpage = 1
+            if UI.cat ~= name then
+                UI.cat = name
+                UI.pickFirst = true
+            end
             S.uiDirty = true
         end)
         b.name = name
@@ -2491,8 +2671,8 @@ local function buildUI()
     end
     UI.hint = mkText(CX, 36, "", COL.dim)
 
-    makeBox(LEFT_X, LEFT_W)
-    makeBox(RIGHT_X, RIGHT_W)
+    UI.lbox = makeBox(LEFT_X, LEFT_W)
+    UI.rbox = makeBox(RIGHT_X, RIGHT_W)
     UI.leftHead = mkText(LEFT_X + 10, BOX_Y + 4, "weapon", COL.dim)
     UI.rightHead = mkText(RIGHT_X + 10, BOX_Y + 4, "", COL.dim)
 
@@ -2502,7 +2682,7 @@ local function buildUI()
         p.next = textButton(right - CHAR_W, BOX_Y + 4, ">", function()
             local list = key == "w" and UI.wlist or UI.slist
             local page = key == "w" and UI.wpage or UI.spage
-            if page * ROWS >= #list then return end
+            if page * UI.rowsVis >= #list then return end
             if key == "w" then
                 UI.wpage += 1
             else
@@ -2527,36 +2707,81 @@ local function buildUI()
     UI.wpager = pager(LEFT_X, LEFT_W, "w")
     UI.spager = pager(RIGHT_X, RIGHT_W, "s")
 
+    local listH = UI.rowsVis * ROW_H
+    UI.wTrack = mkSquare(LEFT_X + LEFT_W - 7, LIST_Y, 5, listH, COL.edge, 54, 2)
+    UI.wThumb = mkSquare(LEFT_X + LEFT_W - 7, LIST_Y, 5, 20, COL.dim, 55, 2)
+    UI.sTrack = mkSquare(RIGHT_X + RIGHT_W - 7, LIST_Y, 5, listH, COL.edge, 54, 2)
+    UI.sThumb = mkSquare(RIGHT_X + RIGHT_W - 7, LIST_Y, 5, 20, COL.dim, 55, 2)
+
+    UI.closeBtn = textButton(WIN_W - 26, 8, "x", function()
+        UI.open = false
+        X.focus = false
+        S.uiDirty = true
+        saveUI()
+    end)
     UI.wrows = {}
     UI.srows = {}
-    for i = 1, ROWS do
+    for i = 1, MAXROWS do
         UI.wrows[i] = makeRow(LEFT_X, LEFT_W, i, function()
-            local w = UI.wlist[(UI.wpage - 1) * ROWS + i]
+            local idx = (UI.wpage - 1) * UI.rowsVis + i
+            local w = UI.wlist[idx]
             if w then
                 UI.wsel = w
+                UI.kbWpn = idx
+                UI.kbShow = false
+                UI.kbFocus = "skin"
+                UI.kbSkin = 1
                 UI.spage = 1
                 S.uiDirty = true
             end
-        end)
+        end, nil, "w")
         UI.srows[i] = makeRow(RIGHT_X, RIGHT_W, i, function()
-            local s = UI.slist[(UI.spage - 1) * ROWS + i]
+            local idx = (UI.spage - 1) * UI.rowsVis + i
+            local s = UI.slist[idx]
             if s and UI.wsel then
+                if s ~= "(default)" and (iskeypressed(0x10) == true or iskeypressed(0xA0) == true or iskeypressed(0xA1) == true) then
+                    pcall(setclipboard, s)
+                    setStatus(true, "copied: %s", s)
+                    return
+                end
+                UI.kbSkin = idx
+                UI.kbShow = false
+                UI.kbFocus = "skin"
                 choose(UI.wsel, s, false)
             end
         end, function()
-            X.toggleFav(UI.slist[(UI.spage - 1) * ROWS + i])
-        end)
+            X.toggleFav(UI.slist[(UI.spage - 1) * UI.rowsVis + i])
+        end, "s")
     end
 
     local by = BOX_Y + BOX_H + 10
+    UI.by0 = by
+    local function regBot(it)
+        if it then
+            it._baseRy = it.ry
+            UI.bottomItems[#UI.bottomItems + 1] = it
+        end
+    end
+    local function regBotBtn(b)
+        if b then
+            b._baseRy = b.ry
+            UI.bottomBtns[#UI.bottomBtns + 1] = b
+            regBot(b.edge)
+            regBot(b.sq)
+            regBot(b.tx)
+        end
+    end
     UI.enable = { rx = CX, ry = by, w = 11 + 8 + 7 * CHAR_W, h = 20, on = true, fn = function()
         S.enabled = not S.enabled
         S.uiDirty = true
     end }
-    mkSquare(CX, by + 4, 11, 11, COL.edge, 52, 3)
-    mkSquare(CX + 1, by + 5, 9, 9, COL.box, 53, 2)
+    regBot(mkSquare(CX, by + 4, 11, 11, COL.edge, 52, 3))
+    regBot(mkSquare(CX + 1, by + 5, 9, 9, COL.box, 53, 2))
     UI.enable.fill = mkSquare(CX + 2, by + 6, 7, 7, COL.accent, 54, 2)
+    regBot(UI.enable.fill)
     UI.enable.tx = mkText(CX + 11 + 8, by + 3, "enabled", COL.text)
+    regBot(UI.enable.tx)
+    regBotBtn(UI.enable)
     UI.buttons[#UI.buttons + 1] = UI.enable
 
     local sx = CX + 14 + 8 + 7 * CHAR_W + 16
@@ -2565,14 +2790,18 @@ local function buildUI()
         S.uiDirty = true
     end }
     UI.searchEdge = mkSquare(sx, by, 190, 20, COL.edge, 52, 6)
-    mkSquare(sx + 1, by + 1, 188, 18, COL.btn, 53, 5)
+    regBot(UI.searchEdge)
+    regBot(mkSquare(sx + 1, by + 1, 188, 18, COL.btn, 53, 5))
     UI.searchTx = mkText(sx + 8, by + 3, "", COL.dim)
+    regBot(UI.searchTx)
+    regBotBtn(UI.search)
     UI.buttons[#UI.buttons + 1] = UI.search
     UI.favBtn = boxButton(sx + 190 + 6, by, "favs", function()
         X.favOnly = not X.favOnly
         UI.spage = 1
         S.uiDirty = true
     end)
+    regBotBtn(UI.favBtn)
     UI.boxed[#UI.boxed + 1] = UI.favBtn
 
     local labels = {
@@ -2583,18 +2812,47 @@ local function buildUI()
     for i = 1, #labels do
         local w = #labels[i][1] * CHAR_W + 20
         bx -= w
-        UI.boxed[#UI.boxed + 1] = boxButton(bx, by, labels[i][1], labels[i][2])
+        local bb = boxButton(bx, by, labels[i][1], labels[i][2])
+        regBotBtn(bb)
+        UI.boxed[#UI.boxed + 1] = bb
         bx -= 6
     end
 
-    mkSquare(CX, by + 30, WIN_W - CX - 10, 1, COL.edge, 51)
+    regBot(mkSquare(CX, by + 30, WIN_W - CX - 10, 1, COL.edge, 51))
     UI.dot = mkSquare(CX + 2, by + 43, 5, 5, COL.accent, 52, 2)
+    regBot(UI.dot)
     UI.status1 = mkText(CX + 14, by + 38, "", COL.text)
+    regBot(UI.status1)
     UI.status2 = mkText(CX + 14, by + 53, "", COL.text)
+    regBot(UI.status2)
+    UI.status3 = mkText(CX + 14, by + 68, "", COL.text)
+    regBot(UI.status3)
+
+    UI.rsz = mkSquare(WIN_W - 14, UI.winH - 14, 12, 12, COL.edge, 58, 2)
+    UI.rszIn = mkSquare(WIN_W - 11, UI.winH - 11, 6, 6, COL.accent, 59, 1)
+    UI.rszBtn = { rx = WIN_W - 14, ry = UI.winH - 14, w = 14, h = 14, on = true, fn = function() end }
+    UI.buttons[#UI.buttons + 1] = UI.rszBtn
+
+    UI.tipSq = mkSquare(0, 0, 100, 18, COL.black, 90, 4)
+    UI.tipSq2 = mkSquare(0, 0, 100, 18, COL.edge, 91, 4)
+    UI.tipTx = mkText(0, 0, "", COL.bright)
+    setShow(UI.tipSq, false)
+    setShow(UI.tipSq2, false)
+    setShow(UI.tipTx, false)
+    if UI.tipTx.d then UI.tipTx.d.ZIndex = 92 end
+    UI.tipSq2.d.Size = Vector2.new(98, 16)
 
     local cam = workspace.CurrentCamera
     local vs = cam and cam.ViewportSize
-    if vs and vs.X and vs.X > WIN_W and vs.Y > WIN_H then
+    if saved then
+        UI.sortApplied = saved.sortApplied == true
+    end
+    applyResize()
+    S.uiDirty = true
+    if saved and vs and saved.x >= 0 and saved.y >= 0 and saved.x + 80 < vs.X and saved.y + 40 < vs.Y then
+        UI.x, UI.y = saved.x, saved.y
+        UI.open = saved.open
+    elseif vs and vs.X and vs.X > WIN_W and vs.Y > WIN_H then
         UI.x = math.floor((vs.X - WIN_W) / 2)
         UI.y = math.floor((vs.Y - WIN_H) / 2)
     end
@@ -2626,23 +2884,70 @@ local function stylePager(p, page, pages)
     end
 end
 
+local function styleScroll(track, thumb, pages, page)
+    local many = pages > 1
+    setShow(track, many)
+    setShow(thumb, many)
+    if many then
+        local listH = UI.rowsVis * ROW_H
+        local th = math.max(16, math.floor(listH / pages))
+        if thumb.h ~= th then
+            thumb.h = th
+            thumb.d.Size = Vector2.new(thumb.w, th)
+        end
+        local ty = LIST_Y + math.floor((listH - th) * (page - 1) / math.max(1, pages - 1))
+        if thumb.ry ~= ty then
+            thumb.ry = ty
+            thumb.placed = false
+        end
+        setColor(thumb, UI.scrollDrag and COL.bright or COL.dim)
+    end
+end
+
 local function refreshUI()
     S.uiDirty = false
+    UI.tipName = nil
 
     local kind = uiKind()
     local desired = kind and S.cos.desired[kind] or S.desired
-    local wl = {}
-    if kind then
-        wl = S.cos.lists[kind]
+    local wl
+    local wsrc = kind and S.cos.lists[kind] or S.weapons
+    local wkey = tostring(kind) .. "|" .. UI.cat
+    if not UI.sortApplied and UI._wlCache and UI._wlCache.key == wkey and UI._wlCache.src == wsrc then
+        wl = UI._wlCache.list
     else
-        for i = 1, #S.weapons do
-            local w = S.weapons[i]
-            local cat = CATEGORY[w] or "Utility"
-            if UI.cat == "All" or cat == UI.cat then wl[#wl + 1] = w end
+        wl = {}
+        if kind then
+            wl = S.cos.lists[kind]
+        else
+            for i = 1, #S.weapons do
+                local w = S.weapons[i]
+                local cat = CATEGORY[w] or "Utility"
+                if UI.cat == "All" or cat == UI.cat then wl[#wl + 1] = w end
+            end
         end
+        if not UI.sortApplied then UI._wlCache = { key = wkey, src = wsrc, list = wl } end
+    end
+    if not kind and UI.sortApplied then
+        local ord = {}
+        for i = 1, #wl do ord[wl[i]] = i end
+        table.sort(wl, function(a, b)
+            local da, db = S.desired[a] ~= nil, S.desired[b] ~= nil
+            if da ~= db then return da end
+            return ord[a] < ord[b]
+        end)
     end
     UI.wlist = wl
-    local wpages = math.max(1, math.ceil(#wl / ROWS))
+    if UI.pickFirst then
+        UI.pickFirst = false
+        UI.wsel = wl[1]
+        UI.kbWpn, UI.kbSkin = 1, 1
+        UI.wpage, UI.spage = 1, 1
+        UI.kbShow = false
+    end
+    UI.kbWpn = math.clamp(UI.kbWpn, 1, math.max(1, #wl))
+    local wpages = math.max(1, math.ceil(#wl / UI.rowsVis))
+    UI.wPages = wpages
     UI.wpage = math.clamp(UI.wpage, 1, wpages)
 
     for i = 1, #UI.modes do
@@ -2663,15 +2968,18 @@ local function refreshUI()
     if kind then
         setText(UI.hint, "left: the " .. kind .. " you have equipped in game    right: what it shows as")
     end
-    setText(UI.leftHead, kind and ("equipped " .. kind) or "weapon")
+    setText(UI.leftHead, fit((kind and ("equipped " .. kind) or "weapon") .. " (" .. #wl .. ")", LEFT_W - 20 - (wpages > 1 and 11 * CHAR_W or 0)))
 
-    for i = 1, ROWS do
-        local idx = (UI.wpage - 1) * ROWS + i
+    for i = 1, UI.rowsVis do
+        local idx = (UI.wpage - 1) * UI.rowsVis + i
         local w = wl[idx]
         local row = UI.wrows[i]
         local selected = w ~= nil and w == UI.wsel
+        local kbHere = w ~= nil and UI.kbShow and UI.kbFocus == "weapon" and idx == UI.kbWpn
         local hover = UI.hover == row
-        styleRow(row, w ~= nil, hover, selected, selected and COL.bright or COL.text)
+        row.fullName = w
+        if hover and w and #w * CHAR_W > row.textW then UI.tipName = w end
+        styleRow(row, w ~= nil, hover, selected or kbHere, selected and COL.bright or COL.text)
         if w then
             local d = desired[w]
             local mark = ""
@@ -2694,10 +3002,31 @@ local function refreshUI()
     stylePager(UI.wpager, UI.wpage, wpages)
 
     local sel = UI.wsel
-    local sl = sel and X.visibleSkins(sel, kind) or {}
+    local sl = {}
+    if sel then
+        local lref = kind and S.cos.lists[kind] or S.skinsByWeapon[sel]
+        local dselNow = kind and S.cos.desired[kind][sel] or S.desired[sel]
+        local skey = tostring(sel) .. "|" .. tostring(kind) .. "|" .. X.query .. "|" .. (X.favOnly and 1 or 0) .. "|" .. (X.favVer or 0) .. "|" .. tostring(dselNow)
+        if UI._slCache and UI._slCache.key == skey and UI._slCache.src == lref then
+            sl = UI._slCache.list
+        else
+            sl = X.visibleSkins(sel, kind)
+            UI._slCache = { key = skey, src = lref, list = sl }
+        end
+    end
     local filt = (X.query ~= "" or X.favOnly) and "  [filtered]" or ""
     UI.slist = sl
-    local spages = math.max(1, math.ceil(#sl / ROWS))
+    if UI.kbFollow then
+        local at = table.find(sl, UI.kbFollow)
+        if at then
+            UI.kbSkin = at
+            UI.spage = math.floor((at - 1) / UI.rowsVis) + 1
+        end
+        UI.kbFollow = nil
+    end
+    UI.kbSkin = math.clamp(UI.kbSkin, 1, math.max(1, #sl))
+    local spages = math.max(1, math.ceil(#sl / UI.rowsVis))
+    UI.sPages = spages
     UI.spage = math.clamp(UI.spage, 1, spages)
 
     local headW = RIGHT_W - 20 - (spages > 1 and 11 * CHAR_W or 0)
@@ -2710,19 +3039,22 @@ local function refreshUI()
     elseif sel then
         local eq = S.equipped[sel]
         local eqText = eq == nil and "hold it once" or (eq == "" and "default" or eq)
-        setText(UI.rightHead, fit("skin  /  equipped: " .. string.lower(eqText) .. filt, headW))
+        setText(UI.rightHead, fit("skin (" .. #sl .. ")  /  equipped: " .. string.lower(eqText) .. filt, headW))
     else
         setText(UI.rightHead, "skin" .. filt)
     end
 
-    for i = 1, ROWS do
-        local idx = (UI.spage - 1) * ROWS + i
+    for i = 1, UI.rowsVis do
+        local idx = (UI.spage - 1) * UI.rowsVis + i
         local s = sl[idx]
         local row = UI.srows[i]
         local d = sel and desired[sel] or nil
         local chosen = s ~= nil and ((s == "(default)" and d == nil) or s == d)
+        local kbHere = s ~= nil and UI.kbShow and UI.kbFocus == "skin" and idx == UI.kbSkin
         local hover = UI.hover == row
-        styleRow(row, s ~= nil, hover, chosen, chosen and COL.bright or COL.text)
+        row.fullName = s
+        if hover and s and s ~= "(default)" and #s * CHAR_W > row.textW then UI.tipName = s end
+        styleRow(row, s ~= nil, hover, chosen or kbHere, chosen and COL.bright or COL.text)
         local showStar = s ~= nil and s ~= "(default)"
         row.starBtn.on = showStar
         setShow(row.star, showStar)
@@ -2774,6 +3106,25 @@ local function refreshUI()
         setColor(UI.searchEdge, X.focus and COL.accent or COL.edge)
         setColor(UI.favBtn.tx, X.favOnly and COL.accent or COL.text)
     end
+    for i = UI.rowsVis + 1, MAXROWS do
+        local wr, sr = UI.wrows[i], UI.srows[i]
+        if wr then
+            wr.on = false
+            setShow(wr.tx, false)
+            setShow(wr.mark, false)
+            setShow(wr.bar, false)
+            setShow(wr.sq, false)
+        end
+        if sr then
+            sr.on = false
+            sr.starBtn.on = false
+            setShow(sr.tx, false)
+            setShow(sr.mark, false)
+            setShow(sr.bar, false)
+            setShow(sr.sq, false)
+            setShow(sr.star, false)
+        end
+    end
     stylePager(UI.spager, UI.spage, spages)
 
     setShow(UI.enable.fill, S.enabled)
@@ -2784,22 +3135,33 @@ local function refreshUI()
         setColor(b.tx, UI.hover == b and COL.bright or COL.text)
     end
 
+    styleScroll(UI.wTrack, UI.wThumb, wpages, UI.wpage)
+    styleScroll(UI.sTrack, UI.sThumb, spages, UI.spage)
+    if UI.rsz then setColor(UI.rsz, UI.hover == UI.rszBtn and COL.accent or COL.edge) end
+    if UI.sortBtn then setColor(UI.sortBtn.tx, UI.sortApplied and COL.accent or COL.dim) end
+
     local st = S.status or ""
-    local max = math.floor(STATUS_W / CHAR_W)
-    local a, b = st, ""
-    if #st > max then
+    local max = math.max(8, math.floor(STATUS_W / CHAR_W))
+    local lines = {}
+    local rest = st
+    for li = 1, 3 do
+        if #rest <= max or li == 3 then
+            lines[li] = li == 3 and fit(rest, STATUS_W) or rest
+            break
+        end
         local cut = max
         for i = max, math.floor(max / 2), -1 do
-            if string.sub(st, i, i) == " " then
+            if string.sub(rest, i, i) == " " then
                 cut = i
                 break
             end
         end
-        a = string.sub(st, 1, cut)
-        b = fit(string.sub(st, cut + 1), STATUS_W)
+        lines[li] = string.sub(rest, 1, cut)
+        rest = string.sub(rest, cut + 1)
     end
-    setText(UI.status1, a)
-    setText(UI.status2, b)
+    setText(UI.status1, lines[1] or "")
+    setText(UI.status2, lines[2] or "")
+    setText(UI.status3, lines[3] or "")
     setColor(UI.dot, S.statusOk and COL.accent or COL.bad)
 end
 
@@ -2825,6 +3187,7 @@ end
 local function uiLoop()
     local mouse = nil
     local prevDown = false
+    local prevDown2 = false
     local prevKeys = {}
     local dragging, dox, doy = false, 0, 0
     local vx, vy, vAt = 0, 0, -10
@@ -2850,8 +3213,10 @@ local function uiLoop()
                 UI.open = not UI.open
                 X.focus = false
                 S.uiDirty = true
+                saveUI()
             end
             local mdown = ismouse1pressed() == true
+            local mdown2 = ismouse2pressed() == true
             local hover = nil
 
             if UI.open and active then
@@ -2876,15 +3241,36 @@ local function uiLoop()
                     end
                 end
 
+                local shiftDown = iskeypressed(0x10) == true or iskeypressed(0xA0) == true or iskeypressed(0xA1) == true
+                if not X.focus and edge(0xBF) then
+                    X.focus = true
+                    S.uiDirty = true
+                end
                 if X.focus then
                     local before = X.query
+                    local function typeCh(ch)
+                        if #X.query < SEARCH_MAX then X.query = X.query .. ch end
+                    end
                     for vk = 0x41, 0x5A do
-                        if edge(vk) and #X.query < SEARCH_MAX then X.query = X.query .. string.char(vk + 32) end
+                        if edge(vk) then typeCh(string.char(vk + (shiftDown and 0 or 32))) end
                     end
+                    local digits = "1234567890"
+                    local symbols = "!@#$%^&*()"
                     for vk = 0x30, 0x39 do
-                        if edge(vk) and #X.query < SEARCH_MAX then X.query = X.query .. string.char(vk) end
+                        if edge(vk) then
+                            local d = vk - 0x30 + 1
+                            typeCh(shiftDown and string.sub(symbols, d, d) or string.sub(digits, d, d))
+                        end
                     end
-                    if edge(0x20) and X.query ~= "" and #X.query < SEARCH_MAX then X.query = X.query .. " " end
+                    local punct = {
+                        { 0xBD, "-", "_" }, { 0xBB, "=", "+" }, { 0xBA, ";", ":" },
+                        { 0xBC, ",", "<" }, { 0xBE, ".", ">" }, { 0xBF, "/", "?" },
+                        { 0xDB, "[", "{" }, { 0xDD, "]", "}" }, { 0xDE, "'", '"' },
+                    }
+                    for i = 1, #punct do
+                        if edge(punct[i][1]) then typeCh(shiftDown and punct[i][3] or punct[i][2]) end
+                    end
+                    if edge(0x20) and X.query ~= "" then typeCh(" ") end
                     if edge(0x08) and #X.query > 0 then X.query = string.sub(X.query, 1, -2) end
                     if edge(0x0D) or edge(0x1B) then
                         X.focus = false
@@ -2892,7 +3278,82 @@ local function uiLoop()
                     end
                     if X.query ~= before then
                         UI.spage = 1
+                        UI.kbSkin = 1
+                        UI.kbShow = true
                         S.uiDirty = true
+                    end
+                end
+
+                if not X.focus and not locked then
+                    if edge(0x09) then
+                        UI.kbFocus = UI.kbFocus == "skin" and "weapon" or "skin"
+                        UI.kbShow = true S.uiDirty = true
+                    end
+                    local function kbPage(which, dir)
+                        if which == "w" then
+                            local p = math.clamp(UI.wpage + dir, 1, UI.wPages)
+                            if p ~= UI.wpage then
+                                UI.wpage = p
+                                UI.kbWpn = (p - 1) * UI.rowsVis + 1
+                            end
+                        else
+                            local p = math.clamp(UI.spage + dir, 1, UI.sPages)
+                            if p ~= UI.spage then
+                                UI.spage = p
+                                UI.kbSkin = (p - 1) * UI.rowsVis + 1
+                            end
+                        end
+                        UI.kbShow = true S.uiDirty = true
+                    end
+                    if UI.kbFocus == "weapon" then
+                        if edge(0x28) and UI.kbWpn < #UI.wlist then
+                            UI.kbWpn += 1
+                            UI.wpage = math.floor((UI.kbWpn - 1) / UI.rowsVis) + 1
+                            UI.kbShow = true S.uiDirty = true
+                        elseif edge(0x26) and UI.kbWpn > 1 then
+                            UI.kbWpn -= 1
+                            UI.wpage = math.floor((UI.kbWpn - 1) / UI.rowsVis) + 1
+                            UI.kbShow = true S.uiDirty = true
+                        elseif edge(0x21) then kbPage("w", -1)
+                        elseif edge(0x22) then kbPage("w", 1)
+                        elseif edge(0x24) then UI.kbWpn = 1 UI.wpage = 1 UI.kbShow = true S.uiDirty = true
+                        elseif edge(0x23) then
+                            UI.kbWpn = #UI.wlist
+                            UI.wpage = math.floor((UI.kbWpn - 1) / UI.rowsVis) + 1
+                            UI.kbShow = true S.uiDirty = true
+                        elseif edge(0x0D) then
+                            local w = UI.wlist[UI.kbWpn]
+                            if w then
+                                UI.wsel = w
+                                UI.spage = 1
+                                UI.kbFocus = "skin"
+                                local want = uiKind() and S.cos.desired[uiKind()][w] or S.desired[w]
+                                local sl2 = X.visibleSkins(w, uiKind())
+                                UI.kbSkin = 1
+                                for i = 1, #sl2 do if sl2[i] == want then UI.kbSkin = i break end end
+                                UI.kbShow = true S.uiDirty = true
+                            end
+                        end
+                    else
+                        if edge(0x28) and UI.kbSkin < #UI.slist then
+                            UI.kbSkin += 1
+                            UI.spage = math.floor((UI.kbSkin - 1) / UI.rowsVis) + 1
+                            UI.kbShow = true S.uiDirty = true
+                        elseif edge(0x26) and UI.kbSkin > 1 then
+                            UI.kbSkin -= 1
+                            UI.spage = math.floor((UI.kbSkin - 1) / UI.rowsVis) + 1
+                            UI.kbShow = true S.uiDirty = true
+                        elseif edge(0x21) then kbPage("s", -1)
+                        elseif edge(0x22) then kbPage("s", 1)
+                        elseif edge(0x24) then UI.kbSkin = 1 UI.spage = 1 UI.kbShow = true S.uiDirty = true
+                        elseif edge(0x23) then
+                            UI.kbSkin = #UI.slist
+                            UI.spage = math.floor((UI.kbSkin - 1) / UI.rowsVis) + 1
+                            UI.kbShow = true S.uiDirty = true
+                        elseif edge(0x0D) and UI.kbShow and UI.wsel then
+                            local s = UI.slist[UI.kbSkin]
+                            if s then UI.kbFollow = s choose(UI.wsel, s, false) S.uiDirty = true end
+                        end
                     end
                 end
 
@@ -2901,7 +3362,23 @@ local function uiLoop()
                         X.focus = false
                         S.uiDirty = true
                     end
-                    if hover then
+                    local listH = UI.rowsVis * ROW_H
+                    if ly >= LIST_Y and ly < LIST_Y + listH and lx >= LEFT_X + LEFT_W - 8 and lx < LEFT_X + LEFT_W - 1 and UI.wPages > 1 then
+                        UI.scrollDrag = "w"
+                    elseif ly >= LIST_Y and ly < LIST_Y + listH and lx >= RIGHT_X + RIGHT_W - 8 and lx < RIGHT_X + RIGHT_W - 1 and UI.sPages > 1 then
+                        UI.scrollDrag = "s"
+                    elseif lx >= WIN_W - 16 and lx <= WIN_W and ly >= (UI.winH or WIN_H) - 16 and ly <= (UI.winH or WIN_H) then
+                        UI.resizing = true
+                        UI.rszStartY = my
+                        UI.rszStartRows = UI.rowsVis
+                        if os.clock() - (UI._rszLast or -10) < 0.35 then
+                            UI.rowsVis = CFG.rows
+                            UI.rszStartRows = UI.rowsVis
+                            applyResize()
+                            saveUI()
+                        end
+                        UI._rszLast = os.clock()
+                    elseif hover then
                         hover.fn()
                     elseif lx >= 0 and lx <= WIN_W and ly >= 0 and ly <= 30 then
                         dragging = true
@@ -2917,19 +3394,85 @@ local function uiLoop()
                         end
                     else
                         dragging = false
+                        saveUI()
                     end
+                end
+
+                if UI.scrollDrag then
+                    if mdown and not locked then
+                        local listH = UI.rowsVis * ROW_H
+                        local rel = math.clamp((ly - LIST_Y) / listH, 0, 1)
+                        if UI.scrollDrag == "w" and UI.wPages > 1 then
+                            UI.wpage = math.clamp(1 + math.floor(rel * UI.wPages + 0.5), 1, UI.wPages)
+                            UI.kbWpn = (UI.wpage - 1) * UI.rowsVis + 1
+                        elseif UI.scrollDrag == "s" and UI.sPages > 1 then
+                            UI.spage = math.clamp(1 + math.floor(rel * UI.sPages + 0.5), 1, UI.sPages)
+                            UI.kbSkin = (UI.spage - 1) * UI.rowsVis + 1
+                        end
+                        S.uiDirty = true
+                    else
+                        UI.scrollDrag = nil
+                    end
+                end
+
+                if UI.resizing then
+                    if mdown and not locked then
+                        local nr = math.clamp(UI.rszStartRows + math.floor((my - UI.rszStartY) / ROW_H), 8, MAXROWS)
+                        if nr ~= UI.rowsVis then
+                            UI.rowsVis = nr
+                            applyResize()
+                        end
+                    else
+                        UI.resizing = false
+                        saveUI()
+                    end
+                end
+
+                if mdown2 and not prevDown2 and not locked and not UI.scrollDrag and hover and hover.rowKind and hover.fullName then
+                    if hover.rowKind == "s" then
+                        if hover.fullName ~= "(default)" then X.toggleFav(hover.fullName) end
+                    else
+                        choose(hover.fullName, "(default)", false)
+                    end
+                    S.uiDirty = true
+                end
+
+                if UI.tipName then
+                    local tw = #UI.tipName * CHAR_W + 14
+                    local txp, typ = lx + 16, ly + 18
+                    if txp + tw > WIN_W then txp = lx - tw - 8 end
+                    if UI.tipSq.rx ~= txp or UI.tipSq.ry ~= typ then
+                        UI.tipSq.rx, UI.tipSq.ry = txp, typ
+                        UI.tipSq2.rx, UI.tipSq2.ry = txp + 1, typ + 1
+                        UI.tipTx.rx, UI.tipTx.ry = txp + 7, typ + 2
+                        UI.tipSq.placed, UI.tipSq2.placed, UI.tipTx.placed = false, false, false
+                    end
+                    if UI.tipSq.w ~= tw then
+                        UI.tipSq.w, UI.tipSq2.w = tw, tw - 2
+                        UI.tipSq.d.Size = Vector2.new(tw, 18)
+                        UI.tipSq2.d.Size = Vector2.new(tw - 2, 16)
+                    end
+                    setText(UI.tipTx, UI.tipName)
+                    setShow(UI.tipSq, true)
+                    setShow(UI.tipSq2, true)
+                    setShow(UI.tipTx, true)
+                else
+                    setShow(UI.tipSq, false)
+                    setShow(UI.tipSq2, false)
+                    setShow(UI.tipTx, false)
                 end
 
             else
                 dragging = false
             end
             prevDown = mdown
+            prevDown2 = mdown2
             if hover ~= UI.hover then
                 UI.hover = hover
                 S.uiDirty = true
             end
 
-            if UI.open and (S.uiDirty or os.clock() - refreshAt > 0.5) then
+            if S.uiDirty or os.clock() - refreshAt > (UI.open and 0.5 or 1) then
                 refreshAt = os.clock()
                 refreshUI()
             end
@@ -2987,5 +3530,6 @@ task.spawn(function()
         log("ui build failed: %s", tostring(err))
         return
     end
+    pcall(function() _G.UI.RemoveTab("Rivals Skins") end)
     uiLoop()
 end)
