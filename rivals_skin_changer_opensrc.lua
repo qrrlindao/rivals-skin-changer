@@ -18,7 +18,7 @@ local CFG = {
     -- Seconds to wait after joining a server before the first memory write. The arena keeps
     -- building its viewmodels/models for a while after the join; writing during that window
     -- touches objects the game is still rebuilding and can crash the client.
-    writeHold = 10,
+    writeHold = 12,
 }
 
 local Players = game:GetService("Players")
@@ -38,6 +38,12 @@ local S = {
     dead = false,
     stopReq = false,
     inTick = false,
+    tickSig = nil,
+    inTickAbort = false,
+    inTickSoft = false,
+    tickChar = nil,
+    tickHrp = nil,
+    tickHum = nil,
     enabled = true,
     wasEnabled = false,
     status = "starting",
@@ -492,7 +498,9 @@ local function rp(a)
     return memory_read("uintptr", a) or 0
 end
 
+local checkWorld
 local function wp(a, v)
+    checkWorld()
     memory_write("uintptr", a, v)
 end
 
@@ -502,6 +510,85 @@ end
 
 local function okp(p)
     return p ~= nil and p > 0x10000 and p < 0x7FFFFFFFFFFF
+end
+
+local stillValid
+
+-- pcall(game:IsLoaded()) is false while Roblox is switching servers / loading the next match.
+local function gameLoading()
+    local okT, t = pcall(function() return type(game.IsLoaded) end)
+    if not okT or t ~= "function" then return false end
+    local ok, v = pcall(function() return game:IsLoaded() end)
+    if not ok then return true end
+    return v == false
+end
+
+
+-- Fingerprint of the live session (DataModel, job, place, workspace, local player, loaded state).
+-- A tick captures it once; if it changes during a yield or right before a memory write, the
+-- tick aborts instead of touching addresses that belonged to the old server.
+local function worldSig()
+    local ok, s = pcall(function()
+        local lp = Players.LocalPlayer
+        local ws = game:GetService("Workspace")
+        local rs = game:GetService("ReplicatedStorage")
+        return string.format("%x|%s|%s|%x|%x|%x|%s",
+            game.Address or 0,
+            tostring(game.JobId or "?"),
+            tostring(game.PlaceId or "?"),
+            ws and ws.Address or 0,
+            rs and rs.Address or 0,
+            lp and lp.Address or 0,
+            (game:IsLoaded() == true) and "loaded" or "loading")
+    end)
+    if ok and type(s) == "string" then return s end
+    return nil
+end
+
+local function sigNow()
+    local ok, s = pcall(worldSig)
+    if ok and type(s) == "string" and s ~= "" then return s end
+    return nil
+end
+
+local function characterChanged()
+    local ch = S.tickChar
+    if not ch then return false end
+    local lp = Players.LocalPlayer
+    local now = lp and lp.Character
+    if now ~= ch then return true end
+    if not ch.Parent then return true end
+    local hrp, hum = S.tickHrp, S.tickHum
+    if not hrp or not hum then return false end
+    if hrp.Parent ~= ch or hum.Parent ~= ch then return true end
+    if (hum.Health or 0) <= 0 then return true end
+    return false
+end
+
+checkWorld = function(deep)
+    if not (S.inTick and S.tickSig ~= nil) then return end
+    local sig = sigNow()
+    if sig == nil or sig ~= S.tickSig then
+        S.inTickAbort = true
+        error("world changed during tick", 0)
+    end
+    if S.root ~= nil and stillValid and not stillValid(S.root) then
+        S.inTickAbort = true
+        error("asset root changed during tick", 0)
+    end
+    if deep and S.tickChar then
+        local okc, gone = pcall(characterChanged)
+        if not okc or gone then
+            S.inTickSoft = true
+            error("character changed during tick", 0)
+        end
+    end
+end
+
+-- Yield inside tick: stop the tick immediately if the world changed while waiting.
+local function pause(seconds)
+    if seconds then task.wait(seconds) else task.wait() end
+    checkWorld(true)
 end
 
 local function ptrOrZero(p)
@@ -573,6 +660,7 @@ local sliceAt = os.clock()
 local function breathe()
     if S.inTick and os.clock() - sliceAt > 0.004 then
         task.wait()
+        checkWorld(true)
         sliceAt = os.clock()
     end
 end
@@ -703,7 +791,9 @@ local function swapContents(a, b)
     local fa = memory_read("float", a + O.scale) or 0
     local fb = memory_read("float", b + O.scale) or 0
     if fa > 0 and fb > 0 and fa ~= fb then
+        checkWorld()
         memory_write("float", a + O.scale, fb)
+        checkWorld()
         memory_write("float", b + O.scale, fa)
     end
     return true
@@ -849,7 +939,7 @@ local function rootValid(r)
     return r ~= nil and r.viewmodels ~= 0 and r.weapons ~= 0
 end
 
-local function stillValid(r)
+stillValid = function(r)
     if not rootValid(r) then return false end
     local lp = Players.LocalPlayer
     if r.datamodel ~= (game.Address or 0) or r.player ~= (lp and lp.Address or 0) then return false end
@@ -870,7 +960,10 @@ end
 -- checks this before touching memory.
 local function worldGone()
     local dm = game.Address or 0
-    return S.world ~= 0 and dm ~= S.world
+    if (S.world ~= 0 and dm ~= S.world) or gameLoading() then return true end
+    if not S.inTick or S.tickSig == nil then return false end
+    local sig = sigNow()
+    return sig == nil or sig ~= S.tickSig
 end
 
 local function writeJournal()
@@ -1324,14 +1417,14 @@ end
 function Core.restoreOverride(weapon)
     local ov = S.over[weapon]
     if not ov then return end
-    if not worldGone() then Defs.restore(ov.writes) end
+    if not worldGone() and stillValid(S.root) then Defs.restore(ov.writes) end
     S.over[weapon] = nil
 end
 
 function Core.restoreSwaps(weapon)
     local ap = S.applied[weapon]
     if not ap then return end
-    if worldGone() then
+    if worldGone() or not stillValid(S.root) then
         S.applied[weapon] = nil
         return
     end
@@ -1356,7 +1449,7 @@ function Core.restore(weapon)
 end
 
 function Core.restoreAll()
-    if worldGone() then
+    if worldGone() or not stillValid(S.root) then
         S.over = {}
         S.applied = {}
         S.retry = {}
@@ -1571,7 +1664,7 @@ function Core.applyDefs(weapon, skin)
     end
     setStatus(true, "loading %s animations and sounds (the menu pauses for a few seconds)...", skin)
     S.uiDirty = true
-    task.wait(0.05)
+    pause(0.05)
     local writes, why = Defs.redirect(from, skin)
     if not writes then
         setStatus(false, "%s: %s", skin, why)
@@ -1672,38 +1765,30 @@ function Core.reconcile(force)
 end
 
 function Core.reset(why)
-    local r = S.root
-    if r and r.datamodel ~= 0 and r.datamodel == (game.Address or 0) then
-        for _, ap in pairs(S.applied) do
-            if ap.a ~= 0 and rp(ap.a + O.children) == ap.vb and rp(ap.b + O.children) == ap.va then
-                swapContents(ap.a, ap.b)
-            end
-            for i = #ap.names, 1, -1 do
-                local n = ap.names[i]
-                if rp(n.a + O.name) == n.pb and rp(n.b + O.name) == n.pa then swapNames(n.a, n.b) end
-            end
-        end
-    end
-    if r and r.datamodel ~= 0 and r.datamodel == (game.Address or 0) then
-        Cos.undoAll()
-    else
-        S.cos.applied = { charm = {}, finisher = {} }
-    end
+    -- Called when the asset root stopped validating mid-session: the game rebuilt or
+    -- replaced its ViewModels. Those objects may already be freed, so restoring them
+    -- by address can corrupt the heap. Forget the old swaps and never write to them.
+    S.cos.applied = { charm = {}, finisher = {} }
     S.cos.cache = {}
     S.cos.retry = {}
     S.applied = {}
+    S.over = {}
     S.retry = {}
-    S.folders = {}
-    S.fpB, S.fpE = 0, 0
     S.defRetry = {}
     S.defFails = {}
+    S.folders = {}
+    S.fpB, S.fpE = 0, 0
     S.donors = nil
+    S.unsafe = {}
+    S.equipped = {}
     S.root = nil
     S.offsetsOk = false
+    S.loadedOk = false
     nameCache = {}
-    writeJournal()
+    strCache = {}
+    if isfile(journalPath()) then pcall(delfile, journalPath()) end
     S.uiDirty = true
-    log("asset root reset (%s)", why)
+    log("asset root reset (%s) - old swaps dropped", why)
 end
 
 function Cos.folders(kind)
@@ -1743,7 +1828,7 @@ end
 function Cos.undo(kind, from)
     local rec = S.cos.applied[kind][from]
     if not rec then return end
-    if worldGone() then
+    if worldGone() or not stillValid(S.root) then
         S.cos.applied[kind][from] = nil
         return
     end
@@ -2112,7 +2197,7 @@ function Defs.redirect(from, to)
     end
     local fs = Defs.slots(from)
     local t1 = os.clock()
-    task.wait(0.05)
+    pause(0.05)
     if S.stopReq then return nil, "stopped" end
     local t2 = os.clock()
     local ts = Defs.slots(to)
@@ -2441,11 +2526,22 @@ end
 -- respawn or the game rebuilding viewmodels restarts the wait instead of writing mid-build.
 local function worldQuiet(now)
     local r = S.root
+    if gameLoading() or not r or not stillValid(r) then
+        S.quietKey, S.quietAt = nil, nil
+        return false, 0
+    end
     local lp = Players.LocalPlayer
     local ch = lp and lp.Character
-    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-    if not hrp or not hum or (hum.Health or 0) <= 0 then return false, 0 end
+    if not ch or not ch.Parent then
+        S.quietKey, S.quietAt = nil, nil
+        return false, 0
+    end
+    local hrp = ch:FindFirstChild("HumanoidRootPart")
+    local hum = ch:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum or (hum.Health or 0) <= 0 or hrp.Parent ~= ch or hum.Parent ~= ch then
+        S.quietKey, S.quietAt = nil, nil
+        return false, 0
+    end
     local key = string.format("%x:%x:%x:%x", game.Address or 0, r.assets, r.viewmodels, hrp.Address or 0)
     if key ~= S.quietKey then
         S.quietKey, S.quietAt = key, now
@@ -2464,20 +2560,27 @@ local function tick()
     local desiredChanged = S.picksPending
 
     local dm = game.Address or 0
-    if not okp(dm) then
+    if not okp(dm) or gameLoading() then
         -- Between servers / leaving the game. Drop the dead world without reading it.
-        if S.world ~= 0 or S.root then
+        if S.world ~= 0 or S.root or next(S.applied) or next(S.over) then
             forgetWorld()
             S.world, S.job, S.place = 0, nil, nil
             S.picksPending = true
             S.uiDirty = true
             setStatus(false, "Loading game...")
+        elseif S.world == 0 then
+            S.picksPending = true
         end
         return
     end
     if not S.journalChecked then
-        S.journalChecked = true
-        undoJournal()
+        local lp = Players.LocalPlayer
+        local ch = lp and lp.Character
+        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp.Parent == ch then
+            S.journalChecked = true
+            undoJournal()
+        end
     end
     local job = game.JobId or ""
     local place = game.PlaceId or 0
@@ -2573,7 +2676,7 @@ local function tick()
         local first = S.status == "starting"
         if unknown > 0 and seed then
             if unknown > 0 then setStatus(true, "reading the game's skin list (%d skins, a few seconds)...", unknown) end
-            task.wait(0.05)
+            pause(0.05)
             local n = Defs.harvestOwners(seed)
             log("skin list read from %s: %d entries", seed, n)
             S.harvestFailed = n == 0
@@ -2603,6 +2706,7 @@ local function tick()
 
     if next(S.desired) or next(S.cos.desired.charm) or next(S.cos.desired.finisher) or #work > 0 then
         local quiet, left = worldQuiet(now)
+        if quiet and (gameLoading() or not stillValid(S.root)) then quiet = false end
         if not quiet then
             if left and left > 0 then
                 setStatus(true, "game settling - picks apply in %ds", math.ceil(left))
@@ -2706,7 +2810,7 @@ local function tick()
                     log("%s: definitions were rebuilt, redoing", w)
                 end
                 ov.verifiedAt = os.clock()
-                task.wait(0.05)
+                pause(0.05)
                 if S.stopReq then return end
             end
         end
@@ -4165,15 +4269,47 @@ task.spawn(function()
     pcall(X.loadAll)
     while S.running and not S.stopReq do
         S.inTick = true
+        S.inTickAbort = false
+        S.inTickSoft = false
+        S.tickSig = sigNow()
+        local okc, ch = pcall(function()
+            local lp = Players.LocalPlayer
+            return lp and lp.Character
+        end)
+        S.tickChar = (okc and ch) or nil
+        S.tickHrp, S.tickHum = nil, nil
+        if S.tickChar then
+            pcall(function()
+                S.tickHrp = S.tickChar:FindFirstChild("HumanoidRootPart")
+                S.tickHum = S.tickChar:FindFirstChildOfClass("Humanoid")
+            end)
+        end
         sliceAt = os.clock()
         local ok, err = pcall(tick)
         S.inTick = false
+        S.tickSig = nil
+        S.tickChar, S.tickHrp, S.tickHum = nil, nil, nil
         if not ok then
-            log("error: %s", tostring(err))
-            setStatus(false, "error - rescanning")
-            S.root = nil
-            S.offsetsOk = false
+            if S.inTickAbort then
+                -- The server/DataModel changed mid-tick: the old addresses are dead. Drop them
+                -- without a single memory read or write and wait for the new world to load.
+                forgetWorld()
+                S.world, S.job, S.place = 0, nil, nil
+                S.picksPending = true
+                S.uiDirty = true
+                setStatus(false, "Loading game...")
+            elseif S.inTickSoft then
+                S.quietKey, S.quietAt = nil, nil
+                setStatus(true, "waiting for your character to settle...")
+            else
+                log("error: %s", tostring(err))
+                setStatus(false, "error - rescanning")
+                S.root = nil
+                S.offsetsOk = false
+            end
         end
+        S.inTickAbort = false
+        S.inTickSoft = false
         if S.stopReq then break end
         task.wait(0.1)
     end
@@ -4210,7 +4346,22 @@ local function rivalsMain()
     _G.__RIVALS_AUTORELOADED = true
     -- Stay off the teleport handler thread and let the new server's DataModel settle.
     task.spawn(function()
-        task.wait(6)
+        -- Wait for the new server, then keep polling while the 1v1 arena is loading so a slow
+        -- load still runs the script (max 90 s). Joining a non-Rivals game aborts at once.
+        local waited = 0
+        while waited < 90 do
+            task.wait(1)
+            waited += 1
+            local g2 = game.GameId or 0
+            local p2 = game.PlaceId or 0
+            local rivals2 = g2 == 6035872082 or p2 == 17625359962
+            local unknown2 = g2 == 0 and p2 == 0
+            if not (rivals2 or unknown2) then return end
+            if waited >= 4 then
+                local okLoad, loaded2 = pcall(function() return game:IsLoaded() end)
+                if (not okLoad) or loaded2 ~= false then break end
+            end
+        end
         local g2 = game.GameId or 0
         local p2 = game.PlaceId or 0
         local rivals2 = g2 == 6035872082 or p2 == 17625359962
