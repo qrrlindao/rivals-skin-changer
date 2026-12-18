@@ -4109,10 +4109,18 @@ end)
 pcall(function()
     if type(queue_on_teleport) ~= "function" then return end
     queue_on_teleport([[
-local ok, src = pcall(httpget, "https://raw.githubusercontent.com/qrrlindao/rivals-skin-changer/refs/heads/main/rivals_skin_changer_opensrc.lua")
-if ok and type(src) == "string" and #src > 1000 then
-    local f = loadstring(src)
-    if f then f() end
+-- Only reload inside RIVALS. Joining any other experience must not run the script.
+-- If both ids are still 0 the game is not loaded yet; assume it is the same experience.
+local gid = game.GameId or 0
+local pid = game.PlaceId or 0
+local rivals = gid == 6035872082 or pid == 17625359962
+local unknown = gid == 0 and pid == 0
+if rivals or unknown then
+    local ok, src = pcall(httpget, "https://raw.githubusercontent.com/qrrlindao/rivals-skin-changer/refs/heads/main/rivals_skin_changer_opensrc.lua")
+    if ok and type(src) == "string" and #src > 1000 then
+        local f = loadstring(src)
+        if f then f() end
+    end
 end
 ]])
 end)
