@@ -15,6 +15,10 @@ local CFG = {
     allowMisfit = true,
     rows = 14,
     startOpen = true,
+    -- Seconds to wait after joining a server before the first memory write. The arena keeps
+    -- building its viewmodels/models for a while after the join; writing during that window
+    -- touches objects the game is still rebuilding and can crash the client.
+    writeHold = 10,
 }
 
 local Players = game:GetService("Players")
@@ -2427,7 +2431,29 @@ local function forgetWorld()
     Inv.ok = false
     strCache = {}
     nameCache = {}
+    S.quietKey = nil
+    S.quietAt = nil
     if isfile(journalPath()) then pcall(delfile, journalPath()) end
+end
+
+-- True once the current world (same datamodel, same asset root, local character spawned)
+-- has stayed put for CFG.writeHold seconds. Reset whenever any of those change, so a
+-- respawn or the game rebuilding viewmodels restarts the wait instead of writing mid-build.
+local function worldQuiet(now)
+    local r = S.root
+    local lp = Players.LocalPlayer
+    local ch = lp and lp.Character
+    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum or (hum.Health or 0) <= 0 then return false, 0 end
+    local key = string.format("%x:%x:%x:%x", game.Address or 0, r.assets, r.viewmodels, hrp.Address or 0)
+    if key ~= S.quietKey then
+        S.quietKey, S.quietAt = key, now
+        return false, 0
+    end
+    local left = CFG.writeHold - (now - (S.quietAt or now))
+    if left > 0 then return false, left end
+    return true, 0
 end
 
 local function tick()
@@ -2572,6 +2598,18 @@ local function tick()
             else
                 setStatus(true, "%d weapons, %d skins - pick a weapon, then a skin", #S.weapons, #S.skins)
             end
+        end
+    end
+
+    if next(S.desired) or next(S.cos.desired.charm) or next(S.cos.desired.finisher) or #work > 0 then
+        local quiet, left = worldQuiet(now)
+        if not quiet then
+            if left and left > 0 then
+                setStatus(true, "game settling - picks apply in %ds", math.ceil(left))
+            else
+                setStatus(true, "waiting for your character to spawn...")
+            end
+            return
         end
     end
 
@@ -4172,7 +4210,7 @@ local function rivalsMain()
     _G.__RIVALS_AUTORELOADED = true
     -- Stay off the teleport handler thread and let the new server's DataModel settle.
     task.spawn(function()
-        task.wait(1.5)
+        task.wait(6)
         local g2 = game.GameId or 0
         local p2 = game.PlaceId or 0
         local rivals2 = g2 == 6035872082 or p2 == 17625359962
