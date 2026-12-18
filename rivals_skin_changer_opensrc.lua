@@ -180,6 +180,9 @@ end
 
         -- Returns true, or false plus a short reason.
         local function sendInput(option)
+            if worldNow() == 0 then
+                return false, "loading game"
+            end
             if not (ishybridenabled and ishybridenabled()) then
                 return false, "needs Hybrid Mode (Pro)"
             end
@@ -227,6 +230,7 @@ end
             local cfg = STATS[key]
             local want = tonumber(S[key])
             if not cfg or not want then return nil end
+            if worldNow() == 0 then return "loading game" end
             local lp = Players.LocalPlayer
             if not lp then return "no local player" end
             local applied, firstErr = false, nil
@@ -439,10 +443,12 @@ end
                         S.lastSend = nil
                         S.status = "world changed: reapplying"
                     end
-                    keep()
-                    if S.enabled then
-                        for key in pairs(STATS) do
-                            if S[key] ~= "" then applyStat(key) end
+                    if dm ~= 0 then
+                        keep()
+                        if S.enabled then
+                            for key in pairs(STATS) do
+                                if S[key] ~= "" then applyStat(key) end
+                            end
                         end
                     end
                 end)
@@ -2383,6 +2389,47 @@ local function settled()
     return true
 end
 
+-- Forget everything whose addresses belong to the previous game world. Never touches
+-- instance memory: the old addresses may already be unmapped, and reading or writing
+-- them can take Matcha (or the client) down during a teleport.
+local function forgetWorld()
+    S.over = {}
+    S.applied = {}
+    S.retry = {}
+    S.defRetry = {}
+    S.defFails = {}
+    S.cos.applied = { charm = {}, finisher = {} }
+    S.cos.retry = {}
+    S.cos.cache = {}
+    S.root = nil
+    S.offsetsOk = false
+    S.loadedOk = false
+    S.defIndex = nil
+    S.defPreloaded = nil
+    S.defRefs = nil
+    S.donors = nil
+    S.donorsAt = 0
+    S.verifyAt = nil
+    S.verifySet = nil
+    S.unsafe = {}
+    S.equipped = {}
+    S.invWeapons = {}
+    S.folders = {}
+    S.fpB, S.fpE = 0, 0
+    S.catalogGrew = false
+    S.ownersTried = false
+    S.ownerTries = 0
+    S.ownersRetryAt = nil
+    Inv.list = 0
+    Inv.searchedAt = -1000
+    Inv.wait = 30
+    Inv.entries = {}
+    Inv.ok = false
+    strCache = {}
+    nameCache = {}
+    if isfile(journalPath()) then pcall(delfile, journalPath()) end
+end
+
 local function tick()
     local work = S.queue
     S.queue = {}
@@ -2392,41 +2439,32 @@ local function tick()
 
     local dm = game.Address or 0
     if not okp(dm) then
-        if rootValid(S.root) then Core.reset("no datamodel") end
+        -- Between servers / leaving the game. Drop the dead world without reading it.
+        if S.world ~= 0 or S.root then
+            forgetWorld()
+            S.world, S.job, S.place = 0, nil, nil
+            S.picksPending = true
+            S.uiDirty = true
+            setStatus(false, "Loading game...")
+        end
         return
     end
     if not S.journalChecked then
         S.journalChecked = true
         undoJournal()
     end
-    if dm ~= S.world then
+    local job = game.JobId or ""
+    local place = game.PlaceId or 0
+    if dm ~= S.world or (S.world ~= 0 and (job ~= S.job or place ~= S.place)) then
         if S.world ~= 0 then
             -- The addresses in these tables belong to the old world. They are dead now, so
             -- forget them: undoing or journaling them would write into the new world.
-            S.over = {}
-            S.applied = {}
-            S.retry = {}
-            S.defRetry = {}
-            S.defFails = {}
-            S.cos.applied = { charm = {}, finisher = {} }
-            S.cos.retry = {}
-            S.cos.cache = {}
-            Inv.list = 0
-            Inv.searchedAt = -1000
-            Inv.wait = 30
-            S.ownersTried = false
-            S.defIndex = nil
-            S.defPreloaded = nil
-            S.defRefs = nil
-            S.ownerTries = 0
-            S.ownersRetryAt = nil
-            strCache = {}
-            if isfile(journalPath()) then pcall(delfile, journalPath()) end
+            forgetWorld()
             S.picksPending = true
             desiredChanged = true
             log("new game world: applying the picks again")
         end
-        S.world = dm
+        S.world, S.job, S.place = dm, job, place
     end
 
     local now = os.clock()
@@ -3736,6 +3774,7 @@ local function uiLoop()
     local vx, vy, vAt = 0, 0, -10
     local refreshAt = 0
     local lastSpKey = nil
+    local uiWorld = game.Address or 0
 
     local function edge(vk)
         local d = iskeypressed(vk) == true
@@ -3746,6 +3785,17 @@ local function uiLoop()
 
     while S.running and not S.dead do
         local ok, err = pcall(function()
+            local nowDm = game.Address or 0
+            if nowDm <= 0x10000 then return end
+            if nowDm ~= uiWorld then
+                -- New server: the cached mouse (and any drag in progress) belongs to the old world.
+                uiWorld = nowDm
+                mouse = nil
+                dragging = false
+                UI.resizing = false
+                prevDown, prevDown2 = false, false
+                prevKeys = {}
+            end
             if not mouse then
                 local lp = Players.LocalPlayer
                 mouse = lp and lp:GetMouse()
@@ -4109,18 +4159,32 @@ end)
 pcall(function()
     if type(queue_on_teleport) ~= "function" then return end
     queue_on_teleport([[
--- Only reload inside RIVALS. Joining any other experience must not run the script.
--- If both ids are still 0 the game is not loaded yet; assume it is the same experience.
-local gid = game.GameId or 0
-local pid = game.PlaceId or 0
-local rivals = gid == 6035872082 or pid == 17625359962
-local unknown = gid == 0 and pid == 0
-if rivals or unknown then
-    local ok, src = pcall(httpget, "https://raw.githubusercontent.com/qrrlindao/rivals-skin-changer/refs/heads/main/rivals_skin_changer_opensrc.lua")
-    if ok and type(src) == "string" and #src > 1000 then
-        local f = loadstring(src)
-        if f then f() end
-    end
+-- Reload only inside RIVALS. Joining any other experience must not run the script.
+-- Runs once per LuaVM: if several copies of this loader were queued, only the first
+-- one proceeds, so a teleport never starts two copies of the script.
+local function rivalsMain()
+    if _G.__RIVALS_AUTORELOADED then return end
+    local gid = game.GameId or 0
+    local pid = game.PlaceId or 0
+    local rivals = gid == 6035872082 or pid == 17625359962
+    local unknown = gid == 0 and pid == 0
+    if not (rivals or unknown) then return end
+    _G.__RIVALS_AUTORELOADED = true
+    -- Stay off the teleport handler thread and let the new server's DataModel settle.
+    task.spawn(function()
+        task.wait(1.5)
+        local g2 = game.GameId or 0
+        local p2 = game.PlaceId or 0
+        local rivals2 = g2 == 6035872082 or p2 == 17625359962
+        local unknown2 = g2 == 0 and p2 == 0
+        if not (rivals2 or unknown2) then return end
+        local ok, src = pcall(httpget, "https://raw.githubusercontent.com/qrrlindao/rivals-skin-changer/refs/heads/main/rivals_skin_changer_opensrc.lua")
+        if ok and type(src) == "string" and #src > 1000 then
+            local f = loadstring(src)
+            if f then pcall(f) end
+        end
+    end)
 end
+rivalsMain()
 ]])
 end)
