@@ -1,3 +1,5 @@
+if _G.RivalsSpoof and _G.RivalsSpoof.stop then pcall(_G.RivalsSpoof.stop) end
+
 local PREV = _G.RivalsSkins
 if PREV and PREV.stop then
     pcall(PREV.stop)
@@ -85,6 +87,363 @@ local function log(fmt, ...)
     t[#t + 1] = string.format("%.1f %s", os.clock(), msg)
     if #t > 300 then table.remove(t, 1) end
 end
+
+-- ===== Spoof backend: SetControls input spoof (server side, Hybrid Mode) + local-only Level/Streak =====
+    -- Spoof backend: SetControls input spoof (server side, Hybrid Mode) + local-only Level/Streak.
+        local function buildSP()
+            local CFG = {
+                dir = "rivals_spoof", keepEvery = 2,
+            }
+        -- SetControls remote and its four options, from the snippet supplied 2026-12-16
+        local CONTROLS_PATH = { "Remotes", "Replication", "Fighter", "SetControls" }
+        local CONTROLS = { "Gamepad", "Touch", "VR", "MouseKeyboard" }
+
+        -- Local-only stats: same names the old rivals_spoof used, read by the game's own UI.
+        local STATS = {
+            level = { attrs = { "Level" }, values = { "CustomLeaderstats/Level" } },
+            streak = { attrs = { "StatisticDuelsWinStreak" }, values = { "CustomLeaderstats/Win Streak" } },
+        }
+
+
+        local Players = game:GetService("Players")
+        local lp = Players.LocalPlayer
+        local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+        local S = {
+            running = true, open = true, status = "ready",
+            enabled = false, -- spoof on/off (saved)
+            input = "Gamepad", -- option sent to SetControls (saved)
+            level = "", -- digits, "" = original (saved)
+            streak = "", -- digits, "" = original (saved)
+            sent = nil, -- option the server currently has from us; nil = not spoofed
+            lastSend = nil, -- os.clock() of the last attempt
+            lastErr = nil, -- last send error, so a retry loop does not notify every time
+            edit = nil, -- stat key being edited on the overlay
+            buffer = "", -- digits typed so far while editing
+        }
+
+        local Failed, Held = {}, {}
+        local StatRecs = {} -- id -> { key, orig, new, set }
+
+        local function child(root, path)
+            local node = root
+            for part in string.gmatch(path, "[^/]+") do
+                node = node and node:FindFirstChild(part)
+            end
+            return node
+        end
+
+        local function say(msg)
+            S.status = msg
+            if type(notify) == "function" then pcall(notify, msg, "Rivals Spoof", 2.5) end
+        end
+
+        local function digitsOf(raw)
+            return string.sub((string.gsub(tostring(raw or ""), "%D", "")), 1, 9)
+        end
+
+        local function save()
+            pcall(writefile, CFG.dir .. "/settings.txt", table.concat({
+                "enabled=" .. tostring(S.enabled),
+                "input=" .. tostring(S.input),
+                "level=" .. tostring(S.level),
+                "streak=" .. tostring(S.streak),
+            }, "\n"))
+        end
+
+        local function load()
+            local ok, text = pcall(readfile, CFG.dir .. "/settings.txt")
+            if not ok or type(text) ~= "string" then return end
+            for k, v in string.gmatch(text, "([%w_]+)=([^\n]*)") do
+                if k == "enabled" then
+                    S.enabled = (v == "true")
+                elseif k == "input" and table.find(CONTROLS, v) then
+                    S.input = v
+                elseif k == "level" or k == "streak" then
+                    S[k] = digitsOf(v)
+                end
+            end
+        end
+
+        -- SetControls (server side)
+
+        local function setControlsRemote()
+            return child(ReplicatedStorage, table.concat(CONTROLS_PATH, "/"))
+        end
+
+        -- Returns true, or false plus a short reason.
+        local function sendInput(option)
+            if not (ishybridenabled and ishybridenabled()) then
+                return false, "needs Hybrid Mode (Pro)"
+            end
+            local remote = setControlsRemote()
+            if not remote then return false, "SetControls remote not found" end
+            local ok, err = pcall(function() remote:FireServer(option) end)
+            if not ok then return false, "send failed: " .. tostring(err) end
+            return true
+        end
+
+        -- Called every tick: sends now, then re-sends every CFG.keepEvery seconds while enabled.
+        local function keep()
+            if not S.enabled or S.input == "MouseKeyboard" then return end
+            local now = os.clock()
+            if S.lastSend and now - S.lastSend < CFG.keepEvery then return end
+            S.lastSend = now
+            local ok, err = sendInput(S.input)
+            if ok then
+                if S.sent ~= S.input then say("sent: " .. S.input) end
+                S.sent, S.lastErr = S.input, nil
+            elseif S.lastErr ~= err then
+                S.lastErr = err
+                say("input: " .. tostring(err))
+            end
+        end
+
+        -- Local-only stats (attributes + CustomLeaderstats values)
+
+        local function statSlot(id, key, get, set)
+            local okRead, cur = pcall(get)
+            if not okRead or cur == nil then return nil end
+            if type(cur) ~= "number" then return nil, "type " .. type(cur) .. " not supported" end
+            local rec = StatRecs[id]
+            if not rec then
+                rec = { key = key, orig = cur, set = set }
+                StatRecs[id] = rec
+            elseif cur ~= rec.new then
+                rec.orig, rec.set = cur, set
+            end
+            return rec, nil, cur
+        end
+
+        -- Returns nil when at least one target got the value, or the first reason otherwise.
+        local function applyStat(key)
+            local cfg = STATS[key]
+            local want = tonumber(S[key])
+            if not cfg or not want then return nil end
+            local applied, firstErr = false, nil
+            for _, name in ipairs(cfg.attrs) do
+                local id = key .. ":attr:" .. name
+                local rec, err, cur = statSlot(id, key,
+                    function() return lp:GetAttribute(name) end,
+                    function(v) lp:SetAttribute(name, v) end)
+                if rec then
+                    rec.new = want
+                    if cur ~= want then
+                        local okWrite, e = pcall(rec.set, want)
+                        if okWrite then applied = true else firstErr = firstErr or (name .. ": " .. tostring(e)) end
+                    else
+                        applied = true
+                    end
+                elseif err then
+                    firstErr = firstErr or err
+                end
+            end
+            for _, path in ipairs(cfg.values) do
+                local inst = child(lp, path)
+                if inst then
+                    local id = key .. ":val:" .. path
+                    local rec, err, cur = statSlot(id, key,
+                        function() return inst.Value end,
+                        function(v) inst.Value = v end)
+                    if rec then
+                        rec.new = want
+                        if cur ~= want then
+                            local okWrite, e = pcall(rec.set, want)
+                            if okWrite then applied = true else firstErr = firstErr or (path .. ": " .. tostring(e)) end
+                        else
+                            applied = true
+                        end
+                    elseif err then
+                        firstErr = firstErr or err
+                    end
+                end
+            end
+            if applied then
+                if Failed[key] then
+                    Failed[key] = nil
+                    say(key .. " = " .. tostring(want) .. " (local only)")
+                end
+                Held[key] = true
+            elseif firstErr then
+                Failed[key] = true
+                S.status = key .. ": " .. firstErr
+            end
+            return firstErr
+        end
+
+        local function restoreStat(key)
+            for id, rec in pairs(StatRecs) do
+                if rec.key == key then
+                    pcall(rec.set, rec.orig)
+                    StatRecs[id] = nil
+                end
+            end
+            Held[key], Failed[key] = nil, nil
+        end
+
+        local function restoreStats()
+            for id, rec in pairs(StatRecs) do
+                pcall(rec.set, rec.orig)
+                StatRecs[id] = nil
+            end
+            Held, Failed = {}, {}
+        end
+
+        local setEnabled -- forward, setStat turns the spoof on
+
+        local function setStat(key, raw)
+            local digits = digitsOf(raw)
+            if digits == S[key] then return end
+            S[key] = digits
+            if digits == "" then
+                restoreStat(key)
+                say(key .. ": original")
+            else
+                if not S.enabled then setEnabled(true) end
+                Failed[key] = nil
+                say(key .. " = " .. digits .. " (local only)")
+            end
+            save()
+        end
+
+        -- toggles
+
+        function setEnabled(on)
+            S.enabled = on == true
+            if S.enabled then
+                S.lastSend = nil
+                if S.input ~= "MouseKeyboard" then say("console spoof on") end
+            else
+                if S.sent and S.sent ~= "MouseKeyboard" then sendInput("MouseKeyboard") end
+                S.sent = nil
+                restoreStats()
+                say("off")
+            end
+            save()
+        end
+
+        local function setInput(option)
+            if S.input == option then return true end
+            S.input = option
+            S.lastSend = nil
+            if S.enabled then
+                if option == "MouseKeyboard" then
+                    if S.sent and S.sent ~= "MouseKeyboard" then sendInput("MouseKeyboard") end
+                    S.sent = nil
+                    say("mouse/keyboard (no spoof)")
+                else
+                    say("input: " .. option)
+                end
+            end
+            save()
+            return true
+        end
+
+        -- UI-facing helpers: edit commit/cancel, digit keys, row clicks.
+        local function commitEdit()
+            local key = S.edit
+            if not key then return end
+            S.edit = nil
+            setStat(key, S.buffer)
+        end
+
+        local function cancelEdit()
+            if not S.edit then return end
+            S.edit = nil
+            S.status = "edit cancelled"
+        end
+
+        local keyHeld = {}
+        local function resetHeld()
+            for vk in pairs(keyHeld) do keyHeld[vk] = false end
+        end
+
+        local function keyEdge(vk)
+            local down = iskeypressed(vk) == true
+            local hit = down and not keyHeld[vk]
+            keyHeld[vk] = down
+            return hit
+        end
+
+        local function beginEdit(key)
+            if S.edit then commitEdit() end
+            S.edit, S.buffer = key, S[key] or ""
+            resetHeld()
+        end
+
+        local function keyInput()
+            if not S.edit then return end
+            for vk = 0x30, 0x39 do
+                if keyEdge(vk) and #S.buffer < 9 then S.buffer = S.buffer .. string.char(vk) end
+            end
+            for vk = 0x60, 0x69 do
+                if keyEdge(vk) and #S.buffer < 9 then S.buffer = S.buffer .. string.char(vk - 0x60 + 0x30) end
+            end
+            if keyEdge(0x08) then S.buffer = string.sub(S.buffer, 1, -2) end
+            if keyEdge(0x0D) then commitEdit() end
+            if keyEdge(0x1B) then
+                S.edit = nil
+                S.status = "edit cancelled"
+            end
+        end
+
+        -- row kinds by index: 1 input, 2 enabled, 3 level, 4 streak
+        local function clickRow(row)
+            if row ~= 3 and row ~= 4 then commitEdit() end
+            if row == 1 then
+                local at = table.find(CONTROLS, S.input) or 1
+                setInput(CONTROLS[at % #CONTROLS + 1])
+            elseif row == 2 then
+                setEnabled(not S.enabled)
+            elseif row == 3 then
+                beginEdit("level")
+            elseif row == 4 then
+                beginEdit("streak")
+            end
+        end
+
+        local function stop()
+            if not S.running then return end
+            S.running = false
+            S.edit = nil
+            if S.sent and S.sent ~= "MouseKeyboard" then sendInput("MouseKeyboard") end
+            S.sent = nil
+            restoreStats()
+        end
+
+        pcall(makefolder, CFG.dir)
+        load()
+        if S.enabled then S.status = "resumed" end
+
+        task.spawn(function()
+            while S.running do
+                local ok, err = pcall(function()
+                    keep()
+                    if S.enabled then
+                        for key in pairs(STATS) do
+                            if S[key] ~= "" then applyStat(key) end
+                        end
+                    end
+                end)
+                if not ok then S.status = tostring(err) end
+                task.wait(0.1)
+            end
+        end)
+
+        return {
+            state = S, config = CFG, stop = stop, setEnabled = setEnabled, setInput = setInput, setStat = setStat,
+            commitEdit = commitEdit, cancelEdit = cancelEdit, keyInput = keyInput, clickRow = clickRow,
+            isFailed = function(key) return Failed[key] == true end,
+            isHeld = function(key) return Held[key] == true end,
+        }
+        end
+
+        local SP = buildSP()
+        _G.RivalsSpoof = {
+            state = SP.state, config = SP.config, stop = SP.stop, setEnabled = SP.setEnabled,
+            setInput = SP.setInput, setStat = SP.setStat,
+        }
+
 
 local function setStatus(ok, fmt, ...)
     local good, msg = pcall(string.format, fmt, ...)
@@ -1923,6 +2282,7 @@ local function finalize()
     if S.dead then return end
     S.dead = true
     S.running = false
+    if _G.RivalsSpoof and _G.RivalsSpoof.stop then pcall(_G.RivalsSpoof.stop) end
     pcall(Core.restoreAll)
     pcall(writeJournal)
     for i = 1, #UI.items do
@@ -2586,6 +2946,36 @@ local function applyResize()
     S.uiDirty = true
 end
 
+-- ===== Spoof tab: rows inside the skin changer window =====
+local SPOOF_W = WIN_W - SIDE - 20
+local SP_ROW_H = 28
+local SP_TOP = BOX_Y + 24
+local SP_LABELS = { "Input (sent to server)", "Enabled", "Level (local only)", "Streak (local only)" }
+
+local function both(it)
+    it.both = true
+    return it
+end
+
+local function buildSpoofUI()
+    local first = #UI.items + 1
+    UI.spBox = makeBox(LEFT_X, SPOOF_W)
+    UI.spHead = mkText(LEFT_X + 4, BOX_Y + 4, "spoof  -  SetControls + local stats", COL.accent)
+    UI.spRows = {}
+    for i = 1, #SP_LABELS do
+        local y = SP_TOP + (i - 1) * SP_ROW_H
+        local b = { rx = LEFT_X + 1, ry = y, w = SPOOF_W - 2, h = SP_ROW_H - 2, fn = function() end, on = true, isSpoof = true, idx = i }
+        b.sq = mkSquare(LEFT_X + 1, y, SPOOF_W - 2, SP_ROW_H - 2, COL.rowHover, 53, 4)
+        b.tx = mkText(LEFT_X + 10, y + 6, SP_LABELS[i], COL.text)
+        b.vt = mkText(LEFT_X + 225, y + 6, "", COL.bright)
+        setShow(b.sq, false)
+        UI.buttons[#UI.buttons + 1] = b
+        UI.spRows[i] = b
+    end
+    UI.spNote = mkText(LEFT_X + 4, SP_TOP + #SP_LABELS * SP_ROW_H + 8, "", COL.dim)
+    for i = first, #UI.items do UI.items[i].spoofOnly = true end
+end
+
 local function buildUI()
     UI.cat = "All"
     UI.wsel = nil
@@ -2603,27 +2993,33 @@ local function buildUI()
         UI.rowsVis = saved.rowsVis or CFG.rows
     end
 
-    UI.winBlack = mkSquare(0, 0, WIN_W, WIN_H, COL.black, 48, 8)
-    UI.winEdge = mkSquare(1, 1, WIN_W - 2, WIN_H - 2, COL.edge, 49, 7)
-    UI.winBg = mkSquare(2, 2, WIN_W - 4, WIN_H - 4, COL.bg, 50, 6)
-    UI.winSide = mkSquare(2, 2, SIDE - 2, WIN_H - 4, COL.side, 51, 6)
-    UI.winDiv = mkSquare(SIDE, 10, 1, WIN_H - 20, COL.edge, 52)
+    UI.winBlack = both(mkSquare(0, 0, WIN_W, WIN_H, COL.black, 48, 8))
+    UI.winEdge = both(mkSquare(1, 1, WIN_W - 2, WIN_H - 2, COL.edge, 49, 7))
+    UI.winBg = both(mkSquare(2, 2, WIN_W - 4, WIN_H - 4, COL.bg, 50, 6))
+    UI.winSide = both(mkSquare(2, 2, SIDE - 2, WIN_H - 4, COL.side, 51, 6))
+    UI.winDiv = both(mkSquare(SIDE, 10, 1, WIN_H - 20, COL.edge, 52))
     UI.winH = WIN_H
 
-    mkText(16, 14, "rivals", COL.bright)
-    mkText(16, 30, "skinchanger", COL.accent)
-    mkText(16, 52, "menu", COL.dim)
+    both(mkText(16, 14, "rivals", COL.bright))
+    both(mkText(16, 30, "skinchanger", COL.accent))
+    both(mkText(16, 52, "menu", COL.dim))
 
     UI.modes = {}
-    local modes = { { "skins", "All" }, { "charms", "Charms" }, { "finishers", "Finishers" } }
+    local modes = { { "skins", "All" }, { "charms", "Charms" }, { "finishers", "Finishers" }, { "spoof", "Spoof" } }
     for i = 1, #modes do
         local label, cat = modes[i][1], modes[i][2]
-        local ry = 72 + (i - 1) * 28
-        local b = { rx = 6, ry = ry, w = SIDE - 12, h = 24, on = true, label = label, cat = cat }
+        local ry = 64 + (i - 1) * 24
+        local b = { rx = 6, ry = ry, w = SIDE - 12, h = 24, on = true, label = label, cat = cat, shared = true }
         b.fn = function()
+            local wasSpoof = UI.cat == "Spoof"
+            if wasSpoof and cat ~= "Spoof" and SP then SP.commitEdit() end
             local before = uiKind()
             UI.cat = cat
-            if uiKind() ~= before then
+            if cat == "Spoof" then
+                X.focus = false
+                UI.scrollDrag = nil
+            end
+            if not wasSpoof and cat ~= "Spoof" and uiKind() ~= before then
                 UI.wsel = nil
                 UI.pickFirst = true
             end
@@ -2632,6 +3028,7 @@ local function buildUI()
         b.sq = mkSquare(6, ry, SIDE - 12, 24, COL.rowSel, 53, 5)
         b.line = mkSquare(6, ry + 4, 3, 16, COL.accent, 54, 1)
         b.tx = mkText(20, ry + 5, label, COL.dim)
+        b.sq.both, b.line.both, b.tx.both = true, true, true
         UI.buttons[#UI.buttons + 1] = b
         UI.modes[#UI.modes + 1] = b
     end
@@ -2721,6 +3118,8 @@ local function buildUI()
         S.uiDirty = true
         saveUI()
     end)
+    UI.closeBtn.shared = true
+    UI.closeBtn.tx.both = true
     UI.wrows = {}
     UI.srows = {}
     for i = 1, MAXROWS do
@@ -2820,19 +3219,19 @@ local function buildUI()
         bx -= 6
     end
 
-    regBot(mkSquare(CX, by + 30, WIN_W - CX - 10, 1, COL.edge, 51))
-    UI.dot = mkSquare(CX + 2, by + 43, 5, 5, COL.accent, 52, 2)
+    regBot(both(mkSquare(CX, by + 30, WIN_W - CX - 10, 1, COL.edge, 51)))
+    UI.dot = both(mkSquare(CX + 2, by + 43, 5, 5, COL.accent, 52, 2))
     regBot(UI.dot)
-    UI.status1 = mkText(CX + 14, by + 38, "", COL.text)
+    UI.status1 = both(mkText(CX + 14, by + 38, "", COL.text))
     regBot(UI.status1)
-    UI.status2 = mkText(CX + 14, by + 53, "", COL.text)
+    UI.status2 = both(mkText(CX + 14, by + 53, "", COL.text))
     regBot(UI.status2)
-    UI.status3 = mkText(CX + 14, by + 68, "", COL.text)
+    UI.status3 = both(mkText(CX + 14, by + 68, "", COL.text))
     regBot(UI.status3)
 
-    UI.rsz = mkSquare(WIN_W - 14, UI.winH - 14, 12, 12, COL.edge, 58, 2)
-    UI.rszIn = mkSquare(WIN_W - 11, UI.winH - 11, 6, 6, COL.accent, 59, 1)
-    UI.rszBtn = { rx = WIN_W - 14, ry = UI.winH - 14, w = 14, h = 14, on = true, fn = function() end }
+    UI.rsz = both(mkSquare(WIN_W - 14, UI.winH - 14, 12, 12, COL.edge, 58, 2))
+    UI.rszIn = both(mkSquare(WIN_W - 11, UI.winH - 11, 6, 6, COL.accent, 59, 1))
+    UI.rszBtn = { rx = WIN_W - 14, ry = UI.winH - 14, w = 14, h = 14, on = true, shared = true, fn = function() end }
     UI.buttons[#UI.buttons + 1] = UI.rszBtn
 
     UI.tipSq = mkSquare(0, 0, 100, 18, COL.black, 90, 4)
@@ -2849,6 +3248,7 @@ local function buildUI()
     if saved then
         UI.sortApplied = saved.sortApplied == true
     end
+    if SP then buildSpoofUI() end
     applyResize()
     S.uiDirty = true
     if saved and vs and saved.x >= 0 and saved.y >= 0 and saved.x + 80 < vs.X and saved.y + 40 < vs.Y then
@@ -2906,9 +3306,74 @@ local function styleScroll(track, thumb, pages, page)
     end
 end
 
+local function refreshSpoof()
+    local SS = SP and SP.state or {}
+    local hov = UI.hover
+    for i = 1, #UI.modes do
+        local b = UI.modes[i]
+        local active = b.cat == "Spoof"
+        setColor(b.tx, active and COL.bright or (hov == b and COL.text or COL.dim))
+        setShow(b.line, active)
+        setShow(b.sq, active or hov == b)
+        setColor(b.sq, active and COL.rowSel or COL.rowHover)
+    end
+    for i = 1, #SP_LABELS do
+        local b = UI.spRows[i]
+        local hovered = hov == b
+        setShow(b.sq, hovered)
+        setColor(b.sq, COL.rowHover)
+        setColor(b.tx, hovered and COL.bright or COL.text)
+        local val, col = "", COL.bright
+        if i == 1 then
+            val = tostring(SS.input or "")
+            if SS.enabled and SS.input ~= "MouseKeyboard" then
+                val = val .. (SS.sent == SS.input and "  (sent)" or "  (sending)")
+                if SS.sent == SS.input then col = COL.accent end
+            elseif SS.input == "MouseKeyboard" then
+                col = COL.dim
+            end
+        elseif i == 2 then
+            val = SS.enabled and "yes" or "no"
+            if SS.enabled then col = COL.accent end
+        elseif i == 3 or i == 4 then
+            local key = i == 3 and "level" or "streak"
+            local v = SS[key] or ""
+            if SS.edit == key then
+                val = (SS.buffer or "") .. "_"
+                col = COL.accent
+            elseif v == "" then
+                val = "(original)"
+                col = COL.dim
+            elseif SP and SP.isFailed(key) then
+                val = v .. "  (write failed)"
+                col = COL.warn
+            elseif SP and SP.isHeld(key) then
+                val = v .. "  (on screen)"
+            elseif not SS.enabled then
+                val = v .. "  (off)"
+                col = COL.dim
+            else
+                val = v .. "  (waiting)"
+            end
+        end
+        setText(b.vt, val)
+        setColor(b.vt, col)
+    end
+    setText(UI.spNote, "Hybrid Mode for input. Level/Streak local only. Enter saves, Esc cancels.")
+    setText(UI.status1, fit("spoof: " .. tostring(SS.status or ""), STATUS_W))
+    setText(UI.status2, "")
+    setText(UI.status3, "")
+    setColor(UI.dot, SS.enabled and COL.accent or COL.dim)
+    if UI.rsz then setColor(UI.rsz, hov == UI.rszBtn and COL.accent or COL.edge) end
+end
+
 local function refreshUI()
     S.uiDirty = false
     UI.tipName = nil
+    if UI.cat == "Spoof" then
+        refreshSpoof()
+        return
+    end
 
     local kind = uiKind()
     local desired = kind and S.cos.desired[kind] or S.desired
@@ -3170,9 +3635,11 @@ end
 local function placeUI()
     local moved = UI.moved
     UI.moved = false
+    local spoofMode = UI.cat == "Spoof"
     for i = 1, #UI.items do
         local it = UI.items[i]
         local vis = UI.open and it.show
+            and (it.both or (spoofMode and it.spoofOnly) or (not spoofMode and not it.spoofOnly))
         if vis and (moved or not it.placed) then
             it.d.Position = Vector2.new(UI.x + it.rx, UI.y + it.ry)
             it.placed = true
@@ -3194,6 +3661,7 @@ local function uiLoop()
     local dragging, dox, doy = false, 0, 0
     local vx, vy, vAt = 0, 0, -10
     local refreshAt = 0
+    local lastSpKey = nil
 
     local function edge(vk)
         local d = iskeypressed(vk) == true
@@ -3214,6 +3682,7 @@ local function uiLoop()
             if toggled and active then
                 UI.open = not UI.open
                 X.focus = false
+                if not UI.open and SP then SP.cancelEdit() end
                 S.uiDirty = true
                 saveUI()
             end
@@ -3234,9 +3703,11 @@ local function uiLoop()
                 local lx, ly = mx - UI.x, my - UI.y
 
                 if not locked and not dragging then
+                    local spoofMode = UI.cat == "Spoof"
                     for i = 1, #UI.buttons do
                         local b = UI.buttons[i]
-                        if b.on and lx >= b.rx and lx < b.rx + b.w and ly >= b.ry and ly < b.ry + b.h then
+                        local usable = (b.isSpoof and spoofMode) or (not b.isSpoof and (not spoofMode or b.shared))
+                        if usable and b.on and lx >= b.rx and lx < b.rx + b.w and ly >= b.ry and ly < b.ry + b.h then
                             hover = b
                             break
                         end
@@ -3244,11 +3715,11 @@ local function uiLoop()
                 end
 
                 local shiftDown = iskeypressed(0x10) == true or iskeypressed(0xA0) == true or iskeypressed(0xA1) == true
-                if not X.focus and edge(0xBF) then
+                if UI.cat ~= "Spoof" and not X.focus and edge(0xBF) then
                     X.focus = true
                     S.uiDirty = true
                 end
-                if X.focus then
+                if UI.cat ~= "Spoof" and X.focus then
                     local before = X.query
                     local function typeCh(ch)
                         if #X.query < SEARCH_MAX then X.query = X.query .. ch end
@@ -3287,6 +3758,9 @@ local function uiLoop()
                 end
 
                 if not X.focus and not locked then
+                    if UI.cat == "Spoof" then
+                        if SP then SP.keyInput() end
+                    else
                     if edge(0x09) then
                         UI.kbFocus = UI.kbFocus == "skin" and "weapon" or "skin"
                         UI.kbShow = true S.uiDirty = true
@@ -3357,6 +3831,7 @@ local function uiLoop()
                             if s then UI.kbFollow = s choose(UI.wsel, s, false) S.uiDirty = true end
                         end
                     end
+                    end
                 end
 
                 if mdown and not prevDown and not locked then
@@ -3364,10 +3839,14 @@ local function uiLoop()
                         X.focus = false
                         S.uiDirty = true
                     end
+                    if UI.cat == "Spoof" and hover and hover.isSpoof and SP then
+                        SP.clickRow(hover.idx)
+                        S.uiDirty = true
+                    end
                     local listH = UI.rowsVis * ROW_H
-                    if ly >= LIST_Y and ly < LIST_Y + listH and lx >= LEFT_X + LEFT_W - 8 and lx < LEFT_X + LEFT_W - 1 and UI.wPages > 1 then
+                    if UI.cat ~= "Spoof" and ly >= LIST_Y and ly < LIST_Y + listH and lx >= LEFT_X + LEFT_W - 8 and lx < LEFT_X + LEFT_W - 1 and UI.wPages > 1 then
                         UI.scrollDrag = "w"
-                    elseif ly >= LIST_Y and ly < LIST_Y + listH and lx >= RIGHT_X + RIGHT_W - 8 and lx < RIGHT_X + RIGHT_W - 1 and UI.sPages > 1 then
+                    elseif UI.cat ~= "Spoof" and ly >= LIST_Y and ly < LIST_Y + listH and lx >= RIGHT_X + RIGHT_W - 8 and lx < RIGHT_X + RIGHT_W - 1 and UI.sPages > 1 then
                         UI.scrollDrag = "s"
                     elseif lx >= WIN_W - 16 and lx <= WIN_W and ly >= (UI.winH or WIN_H) - 16 and ly <= (UI.winH or WIN_H) then
                         UI.resizing = true
@@ -3472,6 +3951,19 @@ local function uiLoop()
             if hover ~= UI.hover then
                 UI.hover = hover
                 S.uiDirty = true
+            end
+            if UI.cat == "Spoof" and SP then
+                local ss = SP.state
+                local key = table.concat({
+                    tostring(ss.status), tostring(ss.enabled), tostring(ss.input), tostring(ss.sent),
+                    tostring(ss.edit), tostring(ss.buffer), tostring(ss.level), tostring(ss.streak),
+                    tostring(SP.isFailed("level")), tostring(SP.isFailed("streak")),
+                    tostring(SP.isHeld("level")), tostring(SP.isHeld("streak")),
+                }, "|")
+                if key ~= lastSpKey then
+                    lastSpKey = key
+                    S.uiDirty = true
+                end
             end
 
             if S.uiDirty or os.clock() - refreshAt > (UI.open and 0.5 or 1) then
