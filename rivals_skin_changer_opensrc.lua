@@ -5,6 +5,10 @@ if PREV and PREV.stop then
     pcall(PREV.stop)
 end
 
+-- Unique per execution. Two loads can overlap (queued teleport reload + a manual/duplicate
+-- run); a dying older instance must never stop the newer instance's spoof backend.
+local LOAD_TOKEN = {}
+
 local CFG = {
     toggleKey = 0xA1,
     dir = "rivals_skins",
@@ -457,6 +461,7 @@ end
 
         local SP = buildSP()
         _G.RivalsSpoof = {
+            owner = LOAD_TOKEN,
             state = SP.state, config = SP.config, stop = SP.stop, setEnabled = SP.setEnabled,
             setInput = SP.setInput, setStat = SP.setStat,
         }
@@ -2339,7 +2344,11 @@ local function finalize()
     if S.dead then return end
     S.dead = true
     S.running = false
-    if _G.RivalsSpoof and _G.RivalsSpoof.stop then pcall(_G.RivalsSpoof.stop) end
+    -- Only stop the spoof backend this load created. If a newer load already replaced
+    -- _G.RivalsSpoof, that newer one is not ours to stop.
+    if _G.RivalsSpoof and _G.RivalsSpoof.owner == LOAD_TOKEN and _G.RivalsSpoof.stop then
+        pcall(_G.RivalsSpoof.stop)
+    end
     pcall(Core.restoreAll)
     pcall(writeJournal)
     for i = 1, #UI.items do
@@ -2347,6 +2356,7 @@ local function finalize()
     end
     UI.items = {}
     log("stopped: everything restored")
+    S.gone = true
 end
 
 local T = { checkAt = 0, invAt = 0, swapsAt = 0, recAt = 0 }
@@ -4056,7 +4066,7 @@ UI.open = CFG.startOpen
 
 task.spawn(function()
     local waited = 0
-    while PREV and PREV.state and not PREV.state.dead and waited < 60 do
+    while PREV and PREV.state and not PREV.state.gone and waited < 60 do
         task.wait(0.1)
         waited += 0.1
     end
