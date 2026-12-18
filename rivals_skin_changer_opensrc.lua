@@ -121,6 +121,7 @@ local function ru32slow(a)
     return rb(a) + rb(a + 1) * 256 + rb(a + 2) * 65536 + rb(a + 3) * 16777216
 end
 
+-- Matcha's memory_read has no "uint": "int" is the signed 32-bit type, so normalize it back to 0..2^32-1.
 local FAST32 = false
 do
     local dm = game.Address or 0
@@ -128,7 +129,8 @@ do
         local same, nonzero = true, false
         for k = 0, 7 do
             local a = dm + k * 8
-            local ok, v = pcall(memory_read, "uint", a)
+            local ok, v = pcall(memory_read, "int", a)
+            if ok and type(v) == "number" then v = v % 4294967296 end
             if not ok or type(v) ~= "number" or v ~= ru32slow(a) then
                 same = false
                 break
@@ -142,7 +144,7 @@ do
 end
 
 local function ru32(a)
-    if FAST32 then return memory_read("uint", a) or 0 end
+    if FAST32 then return (memory_read("int", a) or 0) % 4294967296 end
     return ru32slow(a)
 end
 
@@ -161,7 +163,7 @@ local function bytes(a, n)
     local i = 0
     if FAST32 then
         while i + 4 <= n do
-            local w = memory_read("uint", a + i) or 0
+            local w = (memory_read("int", a + i) or 0) % 4294967296
             t[i + 1] = string.char(w % 256)
             t[i + 2] = string.char(math.floor(w / 256) % 256)
             t[i + 3] = string.char(math.floor(w / 65536) % 256)
