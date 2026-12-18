@@ -106,8 +106,6 @@ end
 
 
         local Players = game:GetService("Players")
-        local lp = Players.LocalPlayer
-        local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
         local S = {
             running = true, open = true, status = "ready",
@@ -123,7 +121,11 @@ end
         }
 
         local Failed, Held = {}, {}
-        local StatRecs = {} -- id -> { key, orig, new, set }
+        local StatRecs = {} -- id -> { key, orig, new, set, world }
+
+        local function worldNow()
+            return game.Address or 0
+        end
 
         local function child(root, path)
             local node = root
@@ -168,7 +170,8 @@ end
         -- SetControls (server side)
 
         local function setControlsRemote()
-            return child(ReplicatedStorage, table.concat(CONTROLS_PATH, "/"))
+            local rs = game:GetService("ReplicatedStorage")
+            return child(rs, table.concat(CONTROLS_PATH, "/"))
         end
 
         -- Returns true, or false plus a short reason.
@@ -207,7 +210,7 @@ end
             if type(cur) ~= "number" then return nil, "type " .. type(cur) .. " not supported" end
             local rec = StatRecs[id]
             if not rec then
-                rec = { key = key, orig = cur, set = set }
+                rec = { key = key, orig = cur, set = set, world = worldNow() }
                 StatRecs[id] = rec
             elseif cur ~= rec.new then
                 rec.orig, rec.set = cur, set
@@ -220,6 +223,8 @@ end
             local cfg = STATS[key]
             local want = tonumber(S[key])
             if not cfg or not want then return nil end
+            local lp = Players.LocalPlayer
+            if not lp then return "no local player" end
             local applied, firstErr = false, nil
             for _, name in ipairs(cfg.attrs) do
                 local id = key .. ":attr:" .. name
@@ -274,7 +279,7 @@ end
         local function restoreStat(key)
             for id, rec in pairs(StatRecs) do
                 if rec.key == key then
-                    pcall(rec.set, rec.orig)
+                    if rec.world == worldNow() then pcall(rec.set, rec.orig) end
                     StatRecs[id] = nil
                 end
             end
@@ -283,7 +288,8 @@ end
 
         local function restoreStats()
             for id, rec in pairs(StatRecs) do
-                pcall(rec.set, rec.orig)
+                -- A record from a previous server points at dead instances; never touch it.
+                if rec.world == worldNow() then pcall(rec.set, rec.orig) end
                 StatRecs[id] = nil
             end
             Held, Failed = {}, {}
@@ -416,8 +422,19 @@ end
         if S.enabled then S.status = "resumed" end
 
         task.spawn(function()
+            local statWorld = worldNow()
             while S.running do
                 local ok, err = pcall(function()
+                    local dm = worldNow()
+                    if dm ~= statWorld then
+                        -- New server: the old LocalPlayer/leaderstats instances are dead, so their
+                        -- originals cannot be restored. Start fresh on the new world's objects.
+                        statWorld = dm
+                        StatRecs, Held, Failed = {}, {}, {}
+                        S.sent = nil
+                        S.lastSend = nil
+                        S.status = "world changed: reapplying"
+                    end
                     keep()
                     if S.enabled then
                         for key in pairs(STATS) do
@@ -833,7 +850,19 @@ local function journalPath()
     return CFG.dir .. "/journal.txt"
 end
 
+-- True once the game world those addresses belong to is gone (server change, rejoin, teleport).
+-- Writing to a dead address can corrupt the new world and crash the client, so every undo path
+-- checks this before touching memory.
+local function worldGone()
+    local dm = game.Address or 0
+    return S.world ~= 0 and dm ~= S.world
+end
+
 local function writeJournal()
+    if worldGone() then
+        if isfile(journalPath()) then pcall(delfile, journalPath()) end
+        return
+    end
     local lines = {}
     for _, ov in pairs(S.over) do
         for i = 1, #ov.writes do
@@ -864,7 +893,7 @@ local function writeJournal()
         if isfile(journalPath()) then pcall(delfile, journalPath()) end
         return
     end
-    local head = string.format("%s\nO %x %x %x %x %x\n", tostring(game.JobId), O.children, O.parent, O.name, O.primary, O.scale)
+    local head = string.format("%s\nA %x\nO %x %x %x %x %x\n", tostring(game.JobId), game.Address or 0, O.children, O.parent, O.name, O.primary, O.scale)
     pcall(writefile, journalPath(), head .. table.concat(lines, "\n") .. "\n")
 end
 
@@ -876,13 +905,20 @@ local function undoJournal()
     local lines = {}
     for line in string.gmatch(text, "[^\r\n]+") do lines[#lines + 1] = line end
     if #lines < 3 or lines[1] ~= tostring(game.JobId) then return end
+    local at = 2
+    if string.sub(lines[2], 1, 2) == "A " then
+        local a = tonumber(string.match(lines[2], "^A%s+(%x+)") or "", 16) or 0
+        if a == 0 or a ~= (game.Address or 0) then return end
+        at = 3
+    end
+    if #lines < at + 1 then return end
     local o = {}
-    for v in string.gmatch(lines[2], "%x+") do o[#o + 1] = tonumber(v, 16) end
-    if string.sub(lines[2], 1, 2) ~= "O " or #o ~= 5 then return end
+    for v in string.gmatch(lines[at], "%x+") do o[#o + 1] = tonumber(v, 16) end
+    if string.sub(lines[at], 1, 2) ~= "O " or #o ~= 5 then return end
     local keep = { children = O.children, parent = O.parent, name = O.name, primary = O.primary, scale = O.scale }
     O.children, O.parent, O.name, O.primary, O.scale = o[1], o[2], o[3], o[4], o[5]
     local undone = 0
-    for i = #lines, 3, -1 do
+    for i = #lines, at + 1, -1 do
         local kind = string.sub(lines[i], 1, 1)
         local p = {}
         for v in string.gmatch(string.sub(lines[i], 3), "%x+") do p[#p + 1] = tonumber(v, 16) end
@@ -1273,13 +1309,17 @@ end
 function Core.restoreOverride(weapon)
     local ov = S.over[weapon]
     if not ov then return end
-    Defs.restore(ov.writes)
+    if not worldGone() then Defs.restore(ov.writes) end
     S.over[weapon] = nil
 end
 
 function Core.restoreSwaps(weapon)
     local ap = S.applied[weapon]
     if not ap then return end
+    if worldGone() then
+        S.applied[weapon] = nil
+        return
+    end
     if ap.a ~= 0 and rp(ap.a + O.children) == ap.vb and rp(ap.b + O.children) == ap.va then
         swapContents(ap.a, ap.b)
     end
@@ -1301,6 +1341,19 @@ function Core.restore(weapon)
 end
 
 function Core.restoreAll()
+    if worldGone() then
+        S.over = {}
+        S.applied = {}
+        S.retry = {}
+        S.defRetry = {}
+        S.defFails = {}
+        S.cos.applied = { charm = {}, finisher = {} }
+        S.cos.retry = {}
+        S.cos.cache = {}
+        if isfile(journalPath()) then pcall(delfile, journalPath()) end
+        log("world changed: old swaps dropped (cannot be undone here)")
+        return
+    end
     local names = {}
     for w in pairs(S.applied) do names[#names + 1] = w end
     for w in pairs(S.over) do names[#names + 1] = w end
@@ -1675,6 +1728,10 @@ end
 function Cos.undo(kind, from)
     local rec = S.cos.applied[kind][from]
     if not rec then return end
+    if worldGone() then
+        S.cos.applied[kind][from] = nil
+        return
+    end
     if rec.ka then undoKids(rec.a, rec.b, rec.ka, rec.kb, rec.ea, rec.eb) end
     if rec.na and rp(rec.ma + O.name) == rec.nb and rp(rec.mb + O.name) == rec.na then
         swapNames(rec.ma, rec.mb)
@@ -2334,9 +2391,16 @@ local function tick()
     end
     if dm ~= S.world then
         if S.world ~= 0 then
+            -- The addresses in these tables belong to the old world. They are dead now, so
+            -- forget them: undoing or journaling them would write into the new world.
             S.over = {}
+            S.applied = {}
+            S.retry = {}
             S.defRetry = {}
             S.defFails = {}
+            S.cos.applied = { charm = {}, finisher = {} }
+            S.cos.retry = {}
+            S.cos.cache = {}
             Inv.list = 0
             Inv.searchedAt = -1000
             Inv.wait = 30
@@ -2347,7 +2411,7 @@ local function tick()
             S.ownerTries = 0
             S.ownersRetryAt = nil
             strCache = {}
-            writeJournal()
+            if isfile(journalPath()) then pcall(delfile, journalPath()) end
             S.picksPending = true
             desiredChanged = true
             log("new game world: applying the picks again")
@@ -4026,4 +4090,19 @@ task.spawn(function()
     end
     pcall(function() _G.UI.RemoveTab("Rivals Skins") end)
     uiLoop()
+end)
+-- ===== Survive server changes =====
+-- Matcha restarts the LuaVM when the game sends the player to another server, so running
+-- scripts die there unless they queued a loader for the next server. The queued chunk
+-- downloads the same file again; picks/settings come from disk and an old instance (if it
+-- somehow survived) stops itself at the top of the script.
+pcall(function()
+    if type(queue_on_teleport) ~= "function" then return end
+    queue_on_teleport([[
+local ok, src = pcall(httpget, "https://raw.githubusercontent.com/qrrlindao/rivals-skin-changer/refs/heads/main/rivals_skin_changer_opensrc.lua")
+if ok and type(src) == "string" and #src > 1000 then
+    local f = loadstring(src)
+    if f then f() end
+end
+]])
 end)
