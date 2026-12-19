@@ -15,10 +15,14 @@ local CFG = {
     allowMisfit = true,
     rows = 14,
     startOpen = true,
-    -- Seconds to wait after joining a server before the first memory write. The arena keeps
-    -- building its viewmodels/models for a while after the join; writing during that window
-    -- touches objects the game is still rebuilding and can crash the client.
-    writeHold = 12,
+    -- Seconds to wait after the world (datamodel + asset root + viewmodels root, same values
+    -- that worldQuiet fingerprints) is first seen before the first memory write. The arena
+    -- keeps building its viewmodels/models right after a join, and writing while the roots
+    -- are still changing is what used to crash the client. Previously this was 12 s and it
+    -- also restarted on every character respawn, which pushed the first apply 30-40 s after
+    -- the teleport. 6 s of a stable asset/viewmodels root plus the per-write world guards is
+    -- the same protection without the long stall.
+    writeHold = 6,
 }
 
 local Players = game:GetService("Players")
@@ -74,6 +78,7 @@ local S = {
     fpB = 0,
     fpE = 0,
     donors = nil,
+    donorSearched = nil,
     donorsAt = 0,
     catalogGrew = false,
     verifyAt = nil,
@@ -1262,17 +1267,31 @@ local function codeFolder(weapon)
     return addr
 end
 
-local function buildDonors()
+-- Donors are spare instances anywhere under starter whose Name can be lent to a folder that
+-- has no child with the wanted name (effect folders missing a skin slot). This used to be a
+-- full 60k-instance walk of starter run on EVERY reconcile before any pick: 14 seconds before
+-- a single swap could happen. Now it is a single lazy walk (run during the settling hold as
+-- a prewarm, or on first donor() call), and only looks at the tree once per world.
+local function buildDonorIndex()
+    local r = S.root
+    if not r or r.starter == 0 or r.fallback then
+        S.donors = {}
+        S.donorsAt = os.clock()
+        return
+    end
+    local t0 = os.clock()
     local idx = {}
     local budget = 60000
     local count = 0
+    local visits = 0
     local function walk(inst, depth)
         if depth > 8 or budget < 0 or S.stopReq then return end
         local list = kids(inst)
         if not list then return end
         for i = 1, #list do
             budget -= 1
-            if budget < 0 then return end
+            visits = visits + 1
+            if budget < 0 or S.stopReq then return end
             local c = list[i]
             local n = nameOf(c)
             if n ~= "" then
@@ -1286,13 +1305,12 @@ local function buildDonors()
                 walk(c, depth + 1)
             end
         end
-        breathe()
     end
-    walk(S.root.starter, 0)
+    walk(r.starter, 0)
     S.donors = idx
     S.donorsAt = os.clock()
     S.donorMissed = false
-    log("%d donor names indexed", count)
+    log("%d donor names indexed in %.2fs", count, os.clock() - t0)
 end
 
 local function donorInUse(inst)
@@ -1306,7 +1324,8 @@ end
 
 local function donor(name, pending)
     local r = S.root
-    if r.starter == 0 or r.fallback or not S.donors then return 0 end
+    if not r or r.starter == 0 or r.fallback then return 0 end
+    if not S.donors then buildDonorIndex() end
     local list = S.donors[name]
     if list then
         for i = 1, #list do
@@ -1327,14 +1346,6 @@ local function donor(name, pending)
             end
         end
     end
-    if not S.donorRetry and S.inTick and not S.stopReq and os.clock() - S.donorsAt >= 3 then
-        S.donorRetry = true
-        buildDonors()
-        local d = donor(name, pending)
-        S.donorRetry = false
-        return d
-    end
-    S.donorMissed = true
     return 0
 end
 
@@ -1712,10 +1723,7 @@ function Core.reconcile(force)
         changed = true
     end
 
-    if S.root.starter ~= 0 and not S.root.fallback and next(desired) then
-        if not S.donors or (S.donorMissed and os.clock() - S.donorsAt >= 3) then buildDonors() end
-        if S.stopReq then return end
-    end
+    -- Donor names are searched lazily inside donor(); no full tree walk before applying.
 
     local now = os.clock()
     for w, skin in pairs(desired) do
@@ -1796,6 +1804,8 @@ function Core.reset(why)
     S.folders = {}
     S.fpB, S.fpE = 0, 0
     S.donors = nil
+    S.donorSearched = nil
+    S.donorsAt = 0
     S.unsafe = {}
     S.equipped = {}
     S.root = nil
@@ -2217,7 +2227,29 @@ function Defs.redirect(from, to)
     pause(0.05)
     if S.stopReq then return nil, "stopped" end
     local t2 = os.clock()
-    local ts = Defs.slots(to)
+    -- Find `to` in the same definition node array as `from` instead of paying a second full
+    -- getgc heap scan (slots(to) was ~1.5 s). Same check slots() does, with slots(to) kept as
+    -- the fallback if the neighbor walk does not find it.
+    local ts = nil
+    if #fs > 0 then
+        local idxTo = {}
+        local wantTo, lensTo = { [to] = true }, { [#to] = true }
+        local maxTry = math.min(#fs, 16)
+        for fi = 1, maxTry do
+            idxTo = {}
+            Defs.indexAround(fs[fi].slot, wantTo, lensTo, idxTo, {})
+            local e = idxTo[to]
+            if e and okp(e.value) and gctt(e.value) == e.vtt and Defs.calibrate(e.value, "Image") then
+                local kind = 1
+                if tfind(e.value, "Animations") then kind += 2 end
+                if tfind(e.value, "Rarity") then kind += 4 end
+                ts = { { slot = e.slot, value = e.value, kind = kind, vtt = e.vtt } }
+                log("definition timing %s -> %s: neighbor index %.2fs (anchor %d/%d)", from, to, os.clock() - t2, fi, #fs)
+                break
+            end
+        end
+    end
+    if not ts then ts = Defs.slots(to) end
     local t3 = os.clock()
     if #fs == 0 or #ts == 0 then
         log("definition slots found: %s=%d %s=%d", from, #fs, to, #ts)
@@ -2522,6 +2554,7 @@ local function forgetWorld()
     S.defPreloaded = nil
     S.defRefs = nil
     S.donors = nil
+    S.donorSearched = nil
     S.donorsAt = 0
     S.verifyAt = nil
     S.verifySet = nil
@@ -2546,15 +2579,23 @@ local function forgetWorld()
     if isfile(journalPath()) then pcall(delfile, journalPath()) end
 end
 
--- True once the current world (same datamodel, same asset root, local character spawned)
--- has stayed put for CFG.writeHold seconds. Reset whenever any of those change, so a
--- respawn or the game rebuilding viewmodels restarts the wait instead of writing mid-build.
+-- True once the current world (same datamodel + asset root + viewmodels root) has stayed
+-- put for CFG.writeHold seconds. The character is checked separately after the hold: its
+-- respawn (common while a 1v1 arena loads) must not restart the countdown, or every respawn
+-- costs another full writeHold before picks can be applied.
 local function worldQuiet(now)
     local r = S.root
     if gameLoading() or not r or not stillValid(r) then
         S.quietKey, S.quietAt = nil, nil
         return false, 0
     end
+    local key = string.format("%x:%x:%x", game.Address or 0, r.assets, r.viewmodels)
+    if key ~= S.quietKey then
+        S.quietKey, S.quietAt = key, now
+        return false, 0
+    end
+    local left = CFG.writeHold - (now - (S.quietAt or now))
+    if left > 0 then return false, left end
     local lp = Players.LocalPlayer
     local ch = lp and lp.Character
     if not ch or not ch.Parent then
@@ -2567,13 +2608,6 @@ local function worldQuiet(now)
         S.quietKey, S.quietAt = nil, nil
         return false, 0
     end
-    local key = string.format("%x:%x:%x:%x", game.Address or 0, r.assets, r.viewmodels, hrp.Address or 0)
-    if key ~= S.quietKey then
-        S.quietKey, S.quietAt = key, now
-        return false, 0
-    end
-    local left = CFG.writeHold - (now - (S.quietAt or now))
-    if left > 0 then return false, left end
     return true, 0
 end
 
@@ -2735,6 +2769,21 @@ local function tick()
         if not quiet then
             if left and left > 0 then
                 setStatus(true, "game settling - picks apply in %ds", math.ceil(left))
+                -- The hold only delays WRITES. While it counts down, warm the two slow
+                -- read-only scans (inventory / charm-finisher folders) that the first
+                -- real apply would otherwise pay for after the hold. Both are pure reads.
+                if now - (T.pwInvAt or 0) >= 2 then
+                    T.pwInvAt = now
+                    local want = S.enabled and next(S.desired) ~= nil
+                    timed("inventory read (prewarm)", readInventory, want)
+                end
+                if not S.donors then
+                    timed("donor index (prewarm)", buildDonorIndex)
+                end
+                if now - (T.pwCosAt or 0) >= 3 then
+                    T.pwCosAt = now
+                    timed("cosmetics scan (prewarm)", Cos.scan)
+                end
             else
                 setStatus(true, "waiting for your character to spawn...")
             end
@@ -4472,7 +4521,10 @@ local function rivalsMain()
             local rivals2 = g2 == 6035872082 or p2 == 17625359962
             local unknown2 = g2 == 0 and p2 == 0
             if not (rivals2 or unknown2) then return end
-            if waited >= 4 then
+            -- Start as soon as the new server reports loaded (one 1 s tick minimum); the
+            -- script itself has its own writeHold before touching memory, so waiting longer
+            -- here only delayed the first apply.
+            if waited >= 1 then
                 local okLoad, loaded2 = pcall(function() return game:IsLoaded() end)
                 if (not okLoad) or loaded2 ~= false then break end
             end
