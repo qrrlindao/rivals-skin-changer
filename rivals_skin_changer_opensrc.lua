@@ -2439,6 +2439,10 @@ local function finalize()
     if S.dead then return end
     S.dead = true
     S.running = false
+    if S.uiConn then
+        pcall(function() S.uiConn:Disconnect() end)
+        S.uiConn = nil
+    end
     -- Only stop the spoof backend this load created. If a newer load already replaced
     -- _G.RivalsSpoof, that newer one is not ours to stop.
     if _G.RivalsSpoof and _G.RivalsSpoof.owner == LOAD_TOKEN and _G.RivalsSpoof.stop then
@@ -3925,8 +3929,12 @@ local function uiLoop()
         return e
     end
 
-    while S.running and not S.dead do
-        local ok, err = pcall(function()
+    -- Each iteration used to run inside pcall(function() ... end) with task.wait at the end.
+    -- Matcha occasionally leaves a task.wait thread suspended forever (the UI thread was found
+    -- stuck at the old task.wait line while the tick and spoof loops kept running). Driving the
+    -- UI from RunService.Heartbeat instead means every frame comes from the engine callback,
+    -- not from a sleeping script thread, so the UI cannot silently stall like that again.
+    local function uiFrame()
             local nowDm = game.Address or 0
             if nowDm <= 0x10000 then return end
             if nowDm ~= uiWorld then
@@ -4237,17 +4245,54 @@ local function uiLoop()
                 refreshUI()
             end
             placeUI()
-        end)
-        if not ok then log("ui error: %s", tostring(err)) end
-        task.wait(0.016)
     end
+
+    local uiConn = nil
+    local okc, conn = pcall(function()
+        return game:GetService("RunService").Heartbeat:Connect(function()
+            if not S.running or S.dead then
+                local c = uiConn
+                uiConn = nil
+                if S.uiConn == c then S.uiConn = nil end
+                if c then pcall(function() c:Disconnect() end) end
+                return
+            end
+            local ok, err = pcall(uiFrame)
+            if not ok then log("ui error: %s", tostring(err)) end
+        end)
+    end)
+    if okc and conn then
+        uiConn = conn
+        S.uiConn = conn
+        log("ui loop: heartbeat connected")
+        return
+    end
+    log("ui loop: heartbeat failed (%s) - using wait loop", tostring(conn))
+    task.spawn(function()
+        while S.running and not S.dead do
+            local ok, err = pcall(uiFrame)
+            if not ok then log("ui error: %s", tostring(err)) end
+            task.wait(0.016)
+        end
+    end)
 end
 
 _G.RivalsSkins = {
     state = S,
+    ui = UI,
     pick = pick,
     pickCos = pickCos,
     clearAll = clearAll,
+    refreshUI = refreshUI,
+    placeUI = placeUI,
+    saveUI = saveUI,
+    setOpen = function(v)
+        UI.open = v == nil and (not UI.open) or v == true
+        X.focus = false
+        S.uiDirty = true
+        saveUI()
+        return UI.open
+    end,
     stop = function()
         S.stopReq = true
         if not S.inTick then finalize() end
