@@ -585,9 +585,26 @@ checkWorld = function(deep)
     end
 end
 
+-- Yield inside tick. Matcha's task.wait can leave a thread suspended forever (found stuck with
+-- debug.traceback), which froze the whole skin loop mid-scan: inTick stayed true, weapons 0.
+-- The tick thread now parks itself with coroutine.yield and a RunService.Heartbeat callback
+-- resumes it, so waiting never depends on Matcha's sleep scheduler.
+local tickThread = nil
+local tickResume = { active = false, at = 0 }
+local function tickYield(seconds)
+    if tickThread ~= nil and coroutine.running() == tickThread then
+        tickResume.active = true
+        tickResume.at = os.clock() + (seconds or 0)
+        coroutine.yield()
+        tickResume.active = false
+        return
+    end
+    if seconds then task.wait(seconds) else task.wait() end
+end
+
 -- Yield inside tick: stop the tick immediately if the world changed while waiting.
 local function pause(seconds)
-    if seconds then task.wait(seconds) else task.wait() end
+    tickYield(seconds)
     checkWorld(true)
 end
 
@@ -659,7 +676,7 @@ end
 local sliceAt = os.clock()
 local function breathe()
     if S.inTick and os.clock() - sliceAt > 0.004 then
-        task.wait()
+        tickYield()
         checkWorld(true)
         sliceAt = os.clock()
     end
@@ -2442,6 +2459,10 @@ local function finalize()
     if S.uiConn then
         pcall(function() S.uiConn:Disconnect() end)
         S.uiConn = nil
+    end
+    if S.tickConn then
+        pcall(function() S.tickConn:Disconnect() end)
+        S.tickConn = nil
     end
     -- Only stop the spoof backend this load created. If a newer load already replaced
     -- _G.RivalsSpoof, that newer one is not ours to stop.
@@ -4248,6 +4269,7 @@ local function uiLoop()
     end
 
     local uiConn = nil
+    local lastUiAt = 0
     local okc, conn = pcall(function()
         return game:GetService("RunService").Heartbeat:Connect(function()
             if not S.running or S.dead then
@@ -4257,6 +4279,11 @@ local function uiLoop()
                 if c then pcall(function() c:Disconnect() end) end
                 return
             end
+            -- Heartbeat fires every rendered frame; the UI only needs ~30 Hz. Uncapped, a drag
+            -- rewrote 130+ Drawing positions per frame and made the game feel laggy.
+            local now = os.clock()
+            if now - lastUiAt < 0.033 then return end
+            lastUiAt = now
             local ok, err = pcall(uiFrame)
             if not ok then log("ui error: %s", tostring(err)) end
         end)
@@ -4295,7 +4322,20 @@ _G.RivalsSkins = {
     end,
     stop = function()
         S.stopReq = true
-        if not S.inTick then finalize() end
+        -- The tick thread waits by parking in coroutine.yield and is only woken by its
+        -- Heartbeat callback. Disconnect both callbacks first so nothing from this load can
+        -- touch memory or Drawing again, then finalize immediately even if it was mid-tick.
+        if S.uiConn then
+            pcall(function() S.uiConn:Disconnect() end)
+            S.uiConn = nil
+        end
+        if S.tickConn then
+            pcall(function() S.tickConn:Disconnect() end)
+            S.tickConn = nil
+        end
+        tickThread = nil
+        tickResume.active = false
+        finalize()
     end,
 }
 
@@ -4312,6 +4352,32 @@ task.spawn(function()
     loadPicks()
     loadCos()
     pcall(X.loadAll)
+    -- This thread sleeps via task.wait only through tickYield, which parks it with
+    -- coroutine.yield; Heartbeat resumes it. Finalize disconnects the callback.
+    tickThread = coroutine.running()
+    local tickConn = nil
+    local okTc, tc = pcall(function()
+        return game:GetService("RunService").Heartbeat:Connect(function()
+            if tickResume.active and os.clock() >= tickResume.at then
+                tickResume.active = false
+                local co = tickThread
+                local okr, err = coroutine.resume(co)
+                if not okr then
+                    log("tick resume failed: %s", tostring(err))
+                    tickResume.active = false
+                    tickThread = nil
+                end
+            end
+        end)
+    end)
+    if okTc and tc then
+        tickConn = tc
+        S.tickConn = tc
+        log("tick loop: heartbeat connected")
+    else
+        log("tick loop: heartbeat failed (%s) - using wait loop", tostring(tc))
+        tickThread = nil
+    end
     while S.running and not S.stopReq do
         S.inTick = true
         S.inTickAbort = false
@@ -4356,8 +4422,12 @@ task.spawn(function()
         S.inTickAbort = false
         S.inTickSoft = false
         if S.stopReq then break end
-        task.wait(0.1)
+        tickYield(0.1)
     end
+    tickThread = nil
+    tickResume.active = false
+    if tickConn then pcall(function() tickConn:Disconnect() end) end
+    if S.tickConn == tickConn then S.tickConn = nil end
     finalize()
 end)
 
