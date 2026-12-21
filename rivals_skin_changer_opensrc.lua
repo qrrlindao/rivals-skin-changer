@@ -786,6 +786,8 @@ end
 
 local function swapContents(a, b)
     if not okp(a) or not okp(b) or a == b then return false end
+    local qa, qb = parentOf(a), parentOf(b)
+    if not okp(qa) or not okp(qb) or qa == qb then return false end
     local cs = O.children
     local ca0, ca1 = rp(a + cs), rp(a + cs + 8)
     local cb0, cb1 = rp(b + cs), rp(b + cs + 8)
@@ -971,6 +973,21 @@ stillValid = function(r)
     if nameFresh(r.viewmodels) ~= "ViewModels" then return false end
     if r.fallback and okp(r.player) and findChild(findChild(r.player, "PlayerScripts"), "Assets") ~= 0 then return false end
     return true
+end
+
+-- Per-instance liveness. The world guards only cover DataModel/JobId/asset-root changes; the
+-- arena can destroy and rebuild a single viewmodel while every one of those stays identical.
+-- A freed block usually still reads back its old parent pointer, so the chain has to land
+-- exactly on root within maxDepth, or the instance is treated as gone and never written to.
+local function underRoot(inst, root, maxDepth)
+    if not okp(inst) or not okp(root) then return false end
+    local p = inst
+    for _ = 1, maxDepth or 6 do
+        if p == root then return true end
+        p = rp(p + O.parent)
+        if not okp(p) then return false end
+    end
+    return p == root
 end
 
 local function journalPath()
@@ -1337,12 +1354,14 @@ local function donor(name, pending)
                 end
             end
             if not busy and nameFresh(d) == name then
-                local p = d
+                local p, chain = d, true
                 for _ = 1, 12 do
                     if p == 0 or p == r.starter then break end
-                    p = parentOf(p)
+                    local q = parentOf(p)
+                    if not okp(q) then chain = false break end
+                    p = q
                 end
-                if p == r.starter then return d end
+                if chain and p == r.starter then return d end
             end
         end
     end
@@ -1351,8 +1370,9 @@ end
 
 local function recordSwap(a, b, out)
     local pa, pb = rp(a + O.name), rp(b + O.name)
+    local qa, qb = parentOf(a), parentOf(b)
     if not swapNames(a, b) then return false end
-    out[#out + 1] = { a = a, b = b, pa = pa, pb = pb }
+    out[#out + 1] = { a = a, b = b, pa = pa, pb = pb, qa = qa, qb = qb }
     return true
 end
 
@@ -1449,10 +1469,25 @@ function Core.restoreOverride(weapon)
     S.over[weapon] = nil
 end
 
+-- A swap record is only restorable while both models still hang under the folders they were
+-- applied to. Once the arena rebuilds a model, its address can belong to freed or reused
+-- heap; restoring it then corrupts the allocator and takes the client down a match later.
+function Core.swapAlive(ap)
+    if not ap then return false end
+    if ap.a == 0 or ap.b == 0 then return true end
+    local r = S.root
+    if not r or not rootValid(r) then return false end
+    if not ap.qa or parentOf(ap.a) ~= ap.qa then return false end
+    if not ap.qb or parentOf(ap.b) ~= ap.qb then return false end
+    if not underRoot(ap.qa, r.viewmodels, 4) or not underRoot(ap.qb, r.viewmodels, 4) then return false end
+    return true
+end
+
 function Core.restoreSwaps(weapon)
     local ap = S.applied[weapon]
     if not ap then return end
-    if worldGone() or not stillValid(S.root) then
+    if worldGone() or not stillValid(S.root) or not Core.swapAlive(ap) then
+        if not worldGone() then log("%s: swap record dropped, its models are gone (no write)", weapon) end
         S.applied[weapon] = nil
         return
     end
@@ -1461,7 +1496,8 @@ function Core.restoreSwaps(weapon)
     end
     for i = #ap.names, 1, -1 do
         local n = ap.names[i]
-        if rp(n.a + O.name) == n.pb and rp(n.b + O.name) == n.pa then
+        local parentsOk = (not n.qa or parentOf(n.a) == n.qa) and (not n.qb or parentOf(n.b) == n.qb)
+        if parentsOk and rp(n.a + O.name) == n.pb and rp(n.b + O.name) == n.pa then
             swapNames(n.a, n.b)
         end
         if rp(n.a + O.name) ~= n.pa or rp(n.b + O.name) ~= n.pb then
@@ -1572,6 +1608,8 @@ function Core.apply(weapon, skinName)
 
     local va = rp(wep + O.children)
     local vb = rp(skin + O.children)
+    rec.qa = parentOf(wep)
+    rec.qb = parentOf(skin)
     if not swapContents(wep, skin) then
         undoNames(rec.names)
         setStatus(false, "%s: the client refused the swap", skinName)
@@ -1608,6 +1646,15 @@ function Core.apply(weapon, skinName)
 end
 
 function Core.checkSwaps()
+    local dead = {}
+    for w, ap in pairs(S.applied) do
+        if not Core.swapAlive(ap) then dead[#dead + 1] = w end
+    end
+    for i = 1, #dead do
+        S.applied[dead[i]] = nil
+        S.retry[dead[i]] = nil
+        log("self-check: %s swap record dropped, its models are gone - applying fresh", dead[i])
+    end
     local stale = {}
     for w, ap in pairs(S.applied) do
         local what = nil
@@ -1643,7 +1690,7 @@ function Core.checkSwaps()
             setStatus(true, "%s code is loaded - switch back to the default %s now (it stays loaded until you leave this server)", ap.skin, w)
         end
     end
-    return #stale > 0 or #loaded > 0
+    return #dead > 0 or #stale > 0 or #loaded > 0
 end
 
 local function defKey(weapon)
@@ -1847,6 +1894,10 @@ function Cos.scan()
 end
 
 function Cos.inPlace(rec)
+    if rec.qa and parentOf(rec.a) ~= rec.qa then return false end
+    if rec.qb and parentOf(rec.b) ~= rec.qb then return false end
+    if rec.qma and rec.ma ~= 0 and parentOf(rec.ma) ~= rec.qma then return false end
+    if rec.qmb and rec.mb ~= 0 and parentOf(rec.mb) ~= rec.qmb then return false end
     if rec.ka and (rp(rec.a + O.children) ~= rec.kb or rp(rec.b + O.children) ~= rec.ka) then return false end
     if rec.na and (rp(rec.ma + O.name) ~= rec.nb or rp(rec.mb + O.name) ~= rec.na) then return false end
     return true
@@ -1855,7 +1906,7 @@ end
 function Cos.undo(kind, from)
     local rec = S.cos.applied[kind][from]
     if not rec then return end
-    if worldGone() or not stillValid(S.root) then
+    if worldGone() or not stillValid(S.root) or not Cos.inPlace(rec) then
         S.cos.applied[kind][from] = nil
         return
     end
@@ -1891,6 +1942,7 @@ function Cos.apply(kind, from, to)
         local na, nb = rp(a + O.name), rp(b + O.name)
         if not swapNames(a, b) then return false, "the client refused the swap" end
         rec.ma, rec.mb, rec.na, rec.nb = a, b, na, nb
+        rec.qa, rec.qb = parentOf(a), parentOf(b)
     else
         if mods ~= 0 then
             local ma, mb = findChild(mods, from), findChild(mods, to)
@@ -1898,6 +1950,7 @@ function Cos.apply(kind, from, to)
                 local na, nb = rp(ma + O.name), rp(mb + O.name)
                 if swapNames(ma, mb) then
                     rec.ma, rec.mb, rec.na, rec.nb = ma, mb, na, nb
+                    rec.qma, rec.qmb = parentOf(ma), parentOf(mb)
                 end
             end
         end
@@ -1907,6 +1960,7 @@ function Cos.apply(kind, from, to)
             return false, "the client refused the swap"
         end
         rec.a, rec.b, rec.ka, rec.kb, rec.ea, rec.eb = k.a, k.b, k.ka, k.kb, k.ea, k.eb
+        rec.qa, rec.qb = parentOf(a), parentOf(b)
     end
     S.cos.applied[kind][from] = rec
     return true
@@ -2101,7 +2155,18 @@ function Defs.fastSlots(name)
     return { { slot = node, value = val, kind = kind, vtt = e.vtt } }
 end
 
-function Defs.pair(fs, ts)
+-- A GC slot is only safe to touch while its key is still the same GC string: a collected
+-- table's block can be handed to new data, and rp(slot) can still equal the old value
+-- pointer by luck. The key has to decode to the expected name before any write lands.
+function Defs.slotIs(node, name)
+    if not okp(node) then return false end
+    local kp = rp(node + 16)
+    local ktt = rb(node + 28) % 16
+    if not okp(kp) or gctt(kp) ~= ktt then return false end
+    return tstr(kp) == name
+end
+
+function Defs.pair(fs, ts, fromName, toName)
     local writes = {}
     local used = {}
     for i = 1, #fs do
@@ -2120,13 +2185,14 @@ function Defs.pair(fs, ts)
             end
             if best and not Defs.sameArray(f.slot, best.slot) then best = nil end
             if best and best.value ~= f.value and rp(f.slot) == f.value and rp(best.slot) == best.value
-                and rb(f.slot + 12) % 16 == f.vtt and rb(best.slot + 12) % 16 == best.vtt then
+                and rb(f.slot + 12) % 16 == f.vtt and rb(best.slot + 12) % 16 == best.vtt
+                and Defs.slotIs(f.slot, fromName) and Defs.slotIs(best.slot, toName) then
                 used[f.slot] = true
                 used[best.slot] = true
                 wp(f.slot, best.value)
                 wp(best.slot, f.value)
-                writes[#writes + 1] = { slot = f.slot, orig = f.value, value = best.value }
-                writes[#writes + 1] = { slot = best.slot, orig = best.value, value = f.value }
+                writes[#writes + 1] = { slot = f.slot, orig = f.value, value = best.value, name = fromName }
+                writes[#writes + 1] = { slot = best.slot, orig = best.value, value = f.value, name = toName }
             end
         end
     end
@@ -2215,7 +2281,7 @@ function Defs.redirect(from, to)
             qt = qf and Defs.fastSlots(to)
         end
         if qf and qt then
-            local quick = Defs.pair(qf, qt)
+            local quick = Defs.pair(qf, qt, from, to)
             if #quick > 0 then
                 log("definition timing %s -> %s: indexed, %.2fs", from, to, os.clock() - t0)
                 return quick
@@ -2255,7 +2321,7 @@ function Defs.redirect(from, to)
         log("definition slots found: %s=%d %s=%d", from, #fs, to, #ts)
         return nil, "definitions not loaded yet"
     end
-    local writes = Defs.pair(fs, ts)
+    local writes = Defs.pair(fs, ts, from, to)
     log("definition timing %s -> %s: slots(from) %.2fs, slots(to) %.2fs, match %.2fs", from, to, t1 - t0, t3 - t2, os.clock() - t3)
     if #writes == 0 then return nil, "no definitions to redirect from " .. from .. " to " .. to end
     if #writes == 2 then
@@ -2270,7 +2336,9 @@ end
 
 function Defs.stillApplied(writes)
     for i = 1, #writes do
-        if rp(writes[i].slot) ~= writes[i].value then return false end
+        local w = writes[i]
+        if rp(w.slot) ~= w.value then return false end
+        if w.name and not Defs.slotIs(w.slot, w.name) then return false end
     end
     return true
 end
@@ -2278,7 +2346,9 @@ end
 function Defs.restore(writes)
     for i = #writes, 1, -1 do
         local w = writes[i]
-        if rp(w.slot) == w.value then wp(w.slot, w.orig) end
+        if rp(w.slot) == w.value and (not w.name or Defs.slotIs(w.slot, w.name)) then
+            wp(w.slot, w.orig)
+        end
     end
 end
 
@@ -2589,7 +2659,12 @@ local function worldQuiet(now)
         S.quietKey, S.quietAt = nil, nil
         return false, 0
     end
-    local key = string.format("%x:%x:%x", game.Address or 0, r.assets, r.viewmodels)
+    -- Re-arm the hold whenever the weapons/viewmodels vector changes. Between matches the
+    -- arena can rebuild models while the DataModel, JobId and asset root all stay identical,
+    -- so the world-only key never restarted the hold and writes landed mid-rebuild.
+    local hw, hv = readVec(r.weapons), readVec(r.viewmodels)
+    local arena = hw and hv and string.format("%x:%x:%x:%x", hw.b, hw.e, hv.b, hv.e) or "?"
+    local key = string.format("%x:%x:%x|%s", game.Address or 0, r.assets, r.viewmodels, arena)
     if key ~= S.quietKey then
         S.quietKey, S.quietAt = key, now
         return false, 0
