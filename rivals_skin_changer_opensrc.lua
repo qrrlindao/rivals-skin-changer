@@ -3145,10 +3145,10 @@ local KEY_NAMES = {
     [0x11] = "Ctrl", [0x12] = "Alt", [0x13] = "Pause", [0x14] = "Caps Lock",
     [0x1B] = "Escape", [0x20] = "Space", [0x21] = "Page Up", [0x22] = "Page Down",
     [0x23] = "End", [0x24] = "Home", [0x25] = "Left", [0x26] = "Up",
-    [0x27] = "Right", [0x28] = "Down", [0x2C] = "Print Screen", [0x2D] = "Insert",
-    [0x2E] = "Delete", [0x90] = "Num Lock", [0x91] = "Scroll Lock",
-    [0xA0] = "Left Shift", [0xA1] = "Right Shift", [0xA2] = "Left Ctrl", [0xA3] = "Right Ctrl",
-    [0xA4] = "Left Alt", [0xA5] = "Right Alt",
+    [0x27] = "Right", [0x28] = "Down", [0x2C] = "PrtScrn", [0x2D] = "Insert",
+    [0x2E] = "Delete", [0x90] = "NumLock", [0x91] = "ScrLock",
+    [0xA0] = "LShift", [0xA1] = "RShift", [0xA2] = "LCtrl", [0xA3] = "RCtrl",
+    [0xA4] = "LAlt", [0xA5] = "RAlt",
     [0xBA] = ";", [0xBB] = "=", [0xBC] = ",", [0xBD] = "-", [0xBE] = ".",
     [0xBF] = "/", [0xC0] = "`", [0xDB] = "[", [0xDC] = "\\", [0xDD] = "]",
     [0xDE] = "'",
@@ -3279,7 +3279,7 @@ end
 local function updateKeyLabel()
     if not UI.keyBtn then return end
     if UI.capturing then
-        setText(UI.keyBtn.tx, "press a key...")
+        setText(UI.keyBtn.tx, "press key")
         setColor(UI.keyBtn.tx, COL.accent)
     else
         setText(UI.keyBtn.tx, keyName(CFG.toggleKey))
@@ -3510,7 +3510,7 @@ local function buildUI()
 
     -- Menu key rebind: click, then press any key. Escape cancels.
     both(mkText(16, 280, "menu key", COL.dim))
-    UI.keyBtn = { rx = 14, ry = 296, w = 124, h = 22, on = true, shared = true }
+    UI.keyBtn = { rx = 14, ry = 296, w = 86, h = 22, on = true, shared = true }
     UI.keyBtn.fn = function()
         if SP then SP.cancelEdit() end
         UI.capturing = true
@@ -3519,11 +3519,10 @@ local function buildUI()
         S.uiDirty = true
         updateKeyLabel()
     end
-    UI.keyBtn.edge = both(mkSquare(14, 296, 124, 22, COL.edge, 52, 6))
-    UI.keyBtn.sq = both(mkSquare(15, 297, 122, 20, COL.btn, 53, 5))
+    UI.keyBtn.edge = both(mkSquare(14, 296, 86, 22, COL.edge, 52, 6))
+    UI.keyBtn.sq = both(mkSquare(15, 297, 84, 20, COL.btn, 53, 5))
     UI.keyBtn.tx = both(mkText(24, 300, keyName(CFG.toggleKey), COL.text))
     UI.buttons[#UI.buttons + 1] = UI.keyBtn
-    both(mkText(16, 326, "click, then press", COL.dim))
     UI.filters = {}
     local fx = CX
     for i = 1, 8 do
