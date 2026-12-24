@@ -2461,6 +2461,7 @@ function Defs.harvestOwners(seed)
                 if kind ~= nil and L.tNode then S.defIndex[name] = { slot = n, value = val, vtt = vt, kind = kind } end
             end
         end)
+        S.defPreloaded = true
     end
     if count == 0 then log("harvest: %s definition keys: %s", seed, keysOf(start.value)) end
     return count
@@ -2721,7 +2722,7 @@ local function worldQuiet(now)
     local key = string.format("%x:%x:%x|%s", game.Address or 0, r.assets, r.viewmodels, arena)
     if key ~= S.quietKey then
         S.quietKey, S.quietAt = key, now
-        return false, 0
+        return false, CFG.writeHold
     end
     local left = CFG.writeHold - (now - (S.quietAt or now))
     if left > 0 then return false, left end
@@ -2911,7 +2912,10 @@ local function tick()
         end
     end
 
-    if next(S.desired) or next(S.cos.desired.charm) or next(S.cos.desired.finisher) or #work > 0 then
+    -- The settling hold only gates real work. Once every pick is already applied it must not
+    -- re-arm on respawns or keep overwriting the status with a stale "settling" countdown.
+    local pending = #work > 0 or not settled()
+    if pending then
         local quiet, left = worldQuiet(now)
         if quiet and (gameLoading() or not stillValid(S.root)) then quiet = false end
         if not quiet then
