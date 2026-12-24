@@ -2054,6 +2054,34 @@ local function tfindTable(t, key)
     return v
 end
 
+-- Skin definition kind from the keys the game reads: 1 Image, +2 Animations, +4 Rarity.
+-- A valid table with none of those keys is a placeholder the game resolves as "no skin
+-- definition" (War Horn is one on current builds): kind 0. nil means "not a definition table".
+function Defs.defKind(t)
+    if not okp(t) or not L.tNode or gctt(t) ~= 6 then return nil end
+    local lsz = tlsz(t)
+    if not lsz then return nil end
+    local node = rp(t + L.tNode)
+    if not okp(node) then return nil end
+    local img, anim, rar, any = false, false, false, false
+    for i = 0, 2 ^ lsz - 1 do
+        local kp = rp(node + i * 32 + 16)
+        if okp(kp) and gctt(kp) == rb(node + i * 32 + 28) % 16 then
+            local s = tstr(kp)
+            if s == "Image" then img = true
+            elseif s == "Animations" then anim = true
+            elseif s == "Rarity" then rar = true
+            elseif s == "ItemName" then any = true end
+        end
+    end
+    if not img then
+        -- ItemName + Rarity tables are the shop/display registry, not skin definitions.
+        if any or rar or anim then return nil end
+        return 0
+    end
+    return 1 + (anim and 2 or 0) + (rar and 4 or 0)
+end
+
 function Defs.calibrate(t, key)
     if L.tNode then return tfind(t, key) ~= nil end
     for _, off in ipairs(NODE_OFFSETS) do
@@ -2100,11 +2128,10 @@ function Defs.slots(name)
             if okp(kp) and gctt(kp) == ktt and tstr(kp) == name then
                 local val = rp(node)
                 local vtt = rb(node + 12) % 16
-                if okp(val) and vtt ~= ktt and gctt(val) == vtt and Defs.calibrate(val, "Image") then
-                    local kind = 1
-                    if tfind(val, "Animations") then kind += 2 end
-                    if tfind(val, "Rarity") then kind += 4 end
-                    out[#out + 1] = { slot = node, value = val, kind = kind, vtt = vtt }
+                if okp(val) and vtt ~= ktt and gctt(val) == vtt then
+                    if not L.tNode then Defs.calibrate(val, "Image") end
+                    local kind = Defs.defKind(val)
+                    if kind ~= nil then out[#out + 1] = { slot = node, value = val, kind = kind, vtt = vtt } end
                 end
             end
         end
@@ -2148,10 +2175,10 @@ function Defs.fastSlots(name)
     local ktt = rb(node + 28) % 16
     if not okp(kp) or gctt(kp) ~= ktt or tstr(kp) ~= name then return nil end
     local val = e.value
-    if not okp(val) or ktt == e.vtt or gctt(val) ~= e.vtt or not tfind(val, "Image") then return nil end
-    local kind = 1
-    if tfind(val, "Animations") then kind += 2 end
-    if tfind(val, "Rarity") then kind += 4 end
+    if not okp(val) or ktt == e.vtt or gctt(val) ~= e.vtt then return nil end
+    local kind = e.kind
+    if kind == nil then kind = Defs.defKind(val) end
+    if kind == nil then return nil end
     return { { slot = node, value = val, kind = kind, vtt = e.vtt } }
 end
 
@@ -2171,11 +2198,17 @@ function Defs.pair(fs, ts, fromName, toName)
     local used = {}
     for i = 1, #fs do
         local f = fs[i]
-        if not used[f.slot] then
+        local kindF = Defs.defKind(f.value)
+        if not used[f.slot] and kindF ~= nil then
             local best, bestD = nil, math.huge
+            -- A placeholder `from` (kind 0: a valid empty table with no definition keys, like
+            -- War Horn on current builds) still swaps with the target's real definition; the
+            -- swap keeps both tables referenced by the registry so Luau's GC never frees the
+            -- target's table while we hold the override, and restoring stays safe.
             for k = 1, #ts do
                 local d = ts[k]
-                if d.kind == f.kind and d.vtt == f.vtt and not used[d.slot] then
+                local kindOk = kindF > 0 and d.kind == kindF or kindF == 0 and d.kind > 0
+                if kindOk and d.vtt == f.vtt and not used[d.slot] then
                     local dist = math.abs(d.slot - f.slot)
                     if dist % 32 == 0 and dist <= 32 * 65536 and dist < bestD then
                         bestD = dist
@@ -2366,9 +2399,12 @@ end
 function Defs.harvestOwners(seed)
     strCache = {}
     local slots = Defs.slots(seed)
-    local start = nil
+    local start, defStart = nil, nil
     for i = 1, #slots do
-        if slots[i].kind >= 4 then start = slots[i] end
+        local k = slots[i].kind
+        if k >= 4 then start = slots[i] end
+        -- Skin definitions carry Animations (kind 3 or 7); the shop/display registry (5) does not.
+        if k > 0 and k % 4 >= 2 then defStart = slots[i] end
     end
     if not start then
         log("harvest: no skin definition slot for %s (%d candidates)", seed, #slots)
@@ -2376,37 +2412,55 @@ function Defs.harvestOwners(seed)
     end
     local ktt = rb(start.slot + 28) % 16
     local count = 0
-    local function visit(n)
-        local kp = rp(n + 16)
-        local kt = rb(n + 28) % 16
-        local vt = rb(n + 12) % 16
-        if kt == 0 or vt == 0 then return 0 end
-        if kt ~= ktt or not okp(kp) or gctt(kp) ~= ktt then return -1 end
-        local val = rp(n)
-        if vt ~= start.vtt or not okp(val) or gctt(val) ~= vt then return -1 end
-        local name = tstr(kp)
-        if name then
-            local item = tfindString(val, "ItemName")
-            if item then
-                S.learned[name] = item
-                count += 1
+    local function walk(anchor, visit)
+        local aktt = rb(anchor.slot + 28) % 16
+        local function step(n)
+            local kp = rp(n + 16)
+            local kt = rb(n + 28) % 16
+            local vt = rb(n + 12) % 16
+            if kt == 0 or vt == 0 then return 0 end
+            if kt ~= aktt or not okp(kp) or gctt(kp) ~= kt then return -1 end
+            local val = rp(n)
+            if vt ~= anchor.vtt or not okp(val) or gctt(val) ~= vt then return -1 end
+            local name = tstr(kp)
+            if name then visit(n, name, val, vt) end
+            return 1
+        end
+        for dir = -1, 1, 2 do
+            local empty = 0
+            for i = (dir == 1 and 0 or 1), 8192 do
+                local r = step(anchor.slot + dir * i * 32)
+                if r < 0 then break end
+                if r == 0 then
+                    empty += 1
+                    if empty > 64 then break end
+                else
+                    empty = 0
+                end
+                if i % 64 == 0 then breathe() end
             end
         end
-        return 1
     end
-    for dir = -1, 1, 2 do
-        local empty = 0
-        for i = (dir == 1 and 0 or 1), 8192 do
-            local r = visit(start.slot + dir * i * 32)
-            if r < 0 then break end
-            if r == 0 then
-                empty += 1
-                if empty > 64 then break end
-            else
-                empty = 0
-            end
-            if i % 64 == 0 then breathe() end
+    -- Pass 1: shop registry -> skin owner map (name -> weapon).
+    walk(start, function(n, name, val)
+        local item = tfindString(val, "ItemName")
+        if item then
+            S.learned[name] = item
+            count += 1
         end
+    end)
+    -- Pass 2: weapon definition registry -> flat index of every key (weapon defaults and
+    -- skins alike), so picks never pay a getgc heap scan (~1.5 s) on click. Stale entries
+    -- are rejected by Defs.fastSlots and fall back to a fresh scan.
+    if defStart then
+        S.defIndex = S.defIndex or {}
+        S.defRefs = { defStart.slot, defStart.slot }
+        walk(defStart, function(n, name, val, vt)
+            if not S.defIndex[name] then
+                local kind = Defs.defKind(val)
+                if kind ~= nil and L.tNode then S.defIndex[name] = { slot = n, value = val, vtt = vt, kind = kind } end
+            end
+        end)
     end
     if count == 0 then log("harvest: %s definition keys: %s", seed, keysOf(start.value)) end
     return count
@@ -2837,6 +2891,25 @@ local function tick()
             end
         end
     end
+    -- Fresh world after a teleport: S.learned already knows every skin, so the harvest block
+    -- above is skipped and S.defIndex is nil again. Rebuild the definition index once, during
+    -- the settling hold, instead of letting the first pick pay the getgc scan.
+    if not S.defIndex and not S.ownersRetryAt and now - (S.defIndexAt or -100) >= 8 and #S.skins > 0 then
+        local seed = nil
+        for i = 1, #S.skins do
+            local si = S.skins[i]
+            if si.weapon ~= "" then seed = si.name break end
+        end
+        if seed then
+            S.defIndexAt = now
+            local n = Defs.harvestOwners(seed)
+            if n > 0 and S.defIndex then
+                log("definition index: %d names", n)
+            else
+                S.defIndex = nil
+            end
+        end
+    end
 
     if next(S.desired) or next(S.cos.desired.charm) or next(S.cos.desired.finisher) or #work > 0 then
         local quiet, left = worldQuiet(now)
@@ -3113,137 +3186,185 @@ function X.visibleSkins(sel, kind)
     return out
 end
 
--- Christmas palette: deep pine greens, warm cream text, cranberry selection, gold trim.
+-- Frost palette: midnight navy glass, glacier-blue borders, snow-white text,
+-- sugar-plum selection and frosted ice-blue accent.
 local COL = {
-    black = Color3.fromRGB(3, 12, 8),
-    edge = Color3.fromRGB(54, 104, 76),
-    bg = Color3.fromRGB(11, 28, 20),
-    side = Color3.fromRGB(17, 42, 30),
-    box = Color3.fromRGB(7, 21, 15),
-    rowHover = Color3.fromRGB(26, 62, 44),
-    rowSel = Color3.fromRGB(78, 32, 36),
-    btn = Color3.fromRGB(24, 58, 41),
-    btnHover = Color3.fromRGB(38, 86, 60),
-    bright = Color3.fromRGB(252, 244, 226),
-    text = Color3.fromRGB(210, 226, 212),
-    dim = Color3.fromRGB(126, 158, 136),
-    accent = Color3.fromRGB(216, 72, 78),
-    warn = Color3.fromRGB(244, 196, 84),
-    bad = Color3.fromRGB(255, 110, 92),
+    black = Color3.fromRGB(2, 8, 18),
+    edge = Color3.fromRGB(72, 128, 184),
+    bg = Color3.fromRGB(12, 25, 46),
+    side = Color3.fromRGB(19, 38, 68),
+    box = Color3.fromRGB(8, 19, 38),
+    rowHover = Color3.fromRGB(30, 58, 96),
+    rowSel = Color3.fromRGB(38, 88, 146),
+    btn = Color3.fromRGB(28, 58, 98),
+    btnHover = Color3.fromRGB(46, 86, 136),
+    bright = Color3.fromRGB(248, 250, 255),
+    text = Color3.fromRGB(198, 220, 244),
+    dim = Color3.fromRGB(118, 152, 190),
+    accent = Color3.fromRGB(126, 210, 255),
+    warn = Color3.fromRGB(250, 206, 86),
+    bad = Color3.fromRGB(255, 107, 107),
 }
 
--- Christmas accent palette: candy red, pine green, gold, ice blue, sugar plum.
+-- Frost accent palette: ice blue, gold, berry red, frost violet, northern pine.
 local ACCENTS = {
-    Color3.fromRGB(216, 72, 78),
-    Color3.fromRGB(86, 182, 112),
-    Color3.fromRGB(240, 198, 92),
-    Color3.fromRGB(120, 202, 238),
-    Color3.fromRGB(190, 128, 220),
+    Color3.fromRGB(126, 210, 255),
+    Color3.fromRGB(250, 206, 86),
+    Color3.fromRGB(232, 70, 78),
+    Color3.fromRGB(182, 150, 255),
+    Color3.fromRGB(84, 196, 140),
 }
 S.accentIdx = 1
 
--- ===== Christmas theme data + builders =====
+-- ===== Frost holiday theme data + builders =====
 -- Everything holiday-related lives in one table to keep the chunk's local
 -- register count under Luau's 200 limit (a flat pile of locals overflows it).
 -- Fixed palette is kept distinct from ACCENTS so accent swatches never repaint
--- the ribbon, bulbs, wreath or Santa.
+-- the snow, tree, lights or mascot.
 local XMAS = {
+    white = Color3.fromRGB(244, 248, 252),
+    whiteDk = Color3.fromRGB(174, 204, 236),
+    ice = Color3.fromRGB(140, 212, 255),
+    iceDk = Color3.fromRGB(86, 140, 192),
+    iceSoft = Color3.fromRGB(190, 228, 255),
     red = Color3.fromRGB(228, 62, 68),
     redDk = Color3.fromRGB(148, 32, 38),
-    cream = Color3.fromRGB(246, 238, 216),
     gold = Color3.fromRGB(250, 206, 86),
-    green = Color3.fromRGB(60, 146, 90),
-    pine = Color3.fromRGB(24, 88, 56),
-    ice = Color3.fromRGB(140, 212, 244),
+    goldSoft = Color3.fromRGB(255, 236, 170),
+    goldDim = Color3.fromRGB(196, 154, 62),
+    green = Color3.fromRGB(52, 150, 92),
+    pine = Color3.fromRGB(28, 92, 58),
+    violet = Color3.fromRGB(178, 150, 255),
+    twinkleOn = Color3.fromRGB(255, 248, 214),
+    twinkleOff = Color3.fromRGB(150, 190, 226),
 }
 
--- Bulb pairs: { lit color, dim color }.
-XMAS.bulbs = {
-    { XMAS.gold, Color3.fromRGB(124, 98, 42) },
-    { XMAS.red, Color3.fromRGB(118, 34, 38) },
-    { XMAS.green, Color3.fromRGB(32, 76, 48) },
-    { XMAS.ice, Color3.fromRGB(68, 104, 122) },
+-- Snow drift across the top edge: { x, width, height }, rounded mounds over a flat bar.
+XMAS.drift = {
+    { 0, 46, 7 }, { 40, 52, 9 }, { 86, 38, 6 }, { 140, 58, 8 },
+    { 192, 44, 6 }, { 242, 62, 10 }, { 298, 40, 7 }, { 360, 52, 8 },
+    { 414, 38, 6 }, { 470, 60, 9 }, { 526, 42, 7 }, { 580, 50, 8 },
+    { 636, 40, 6 }, { 680, 60, 9 },
 }
 
--- Snow specks scattered down the sidebar: { x, y, size }.
-XMAS.snow = {
-    { 6, 44, 2 }, { 132, 22, 3 }, { 128, 76, 2 }, { 8, 128, 2 },
-    { 134, 168, 2 }, { 10, 214, 3 }, { 130, 250, 2 }, { 8, 322, 2 },
-    { 58, 342, 2 }, { 116, 346, 2 }, { 12, 360, 3 }, { 22, 408, 2 },
-    { 124, 400, 3 }, { 78, 420, 2 }, { 108, 424, 2 }, { 6, 388, 2 },
+-- Icicles hanging from the drift: { x, segments } (each segment is 3 px tall, narrowing).
+XMAS.icicles = {
+    { 128, 2 }, { 170, 3 }, { 216, 1 }, { 262, 4 }, { 310, 2 },
+    { 352, 3 }, { 396, 1 }, { 440, 2 }, { 486, 4 }, { 530, 2 },
+    { 572, 1 }, { 616, 3 }, { 660, 2 }, { 704, 4 }, { 722, 2 },
 }
 
--- Pixel-art Santa standing on the top-left window edge.
--- 24x30 grid, 4 px per cell (96x120 px). The base frame is stored as horizontal
--- runs, so the sprite costs ~142 Drawing squares instead of one per pixel.
--- Wave and wink are small overlay runs drawn at ZIndex 61 over the base frame.
--- Frames tick at ~1.2 fps for a chunky pixel idle.
-XMAS.santa = {
+-- Falling snow: { x, y0, speed(px/s), size, wobble amplitude, wobble speed, phase }.
+-- x stays inside the right panel (156..740) so snow never covers the sidebar.
+XMAS.flakes = {
+    { 514, 100, 26, 2, 4, 1.25, 5.71 },
+    { 244, 338, 18, 3, 5, 0.67, 0.06 },
+    { 320, 235, 35, 3, 10, 1.41, 2.54 },
+    { 247, 286, 27, 2, 9, 1.45, 0.73 },
+    { 280, 121, 34, 2, 8, 0.63, 0.39 },
+    { 429, 396, 25, 2, 9, 0.96, 5.96 },
+    { 638, 186, 24, 2, 5, 1.47, 5.41 },
+    { 296, 298, 17, 2, 10, 1.24, 6.22 },
+    { 328, 4, 26, 3, 6, 1.29, 0.45 },
+    { 227, 223, 20, 3, 5, 1.03, 5.86 },
+    { 467, 15, 34, 3, 4, 1.44, 4.54 },
+    { 292, 112, 14, 3, 10, 0.86, 6.22 },
+    { 544, 58, 30, 2, 7, 1.24, 3.36 },
+    { 325, 1, 22, 2, 9, 0.96, 3.28 },
+    { 423, 175, 23, 2, 10, 0.71, 3.61 },
+    { 595, 331, 20, 2, 9, 1.46, 2.55 },
+    { 366, 289, 21, 2, 5, 0.66, 1.57 },
+    { 617, 147, 35, 2, 5, 0.91, 1.85 },
+    { 536, 117, 14, 2, 9, 1.36, 3.36 },
+    { 633, 253, 25, 2, 7, 0.71, 3.57 },
+    { 174, 118, 26, 3, 9, 0.74, 1.77 },
+    { 202, 65, 23, 3, 4, 1.48, 3.66 },
+    { 332, 345, 21, 3, 7, 1.20, 0.83 },
+    { 687, 388, 19, 2, 4, 0.85, 2.11 },
+    { 677, 66, 21, 2, 8, 1.16, 4.27 },
+    { 224, 162, 26, 2, 4, 1.20, 4.92 },
+}
+
+-- Twinkling cross-shaped sparkles: { cx, cy }.
+XMAS.glints = {
+    { 196, 12 }, { 330, 11 }, { 510, 12 }, { 610, 10 }, { 700, 12 },
+    { 80, 340 }, { 264, 300 }, { 560, 310 },
+}
+
+-- Pixel-art snowman with top hat and scarf, standing on the top-left snow drift.
+-- 26x28 grid, 4 px per cell (104x112 px). Base frame is run-length encoded into
+-- ~133 Drawing squares. Twig arms are separate 1-cell overlays; wave hides
+-- armDown and shows armUp, wink closes the right eye, puff snow puffs on jumps.
+XMAS.mascot = {
     cell = 4,
-    x = 16,
-    y = -112,
+    x = 20,
+    y = -110,
     period = 0.8,
     colors = {
-        R = Color3.fromRGB(202, 46, 52),   -- suit red
-        r = Color3.fromRGB(138, 26, 36),   -- suit shadow
-        H = Color3.fromRGB(232, 84, 84),   -- hat highlight
-        W = Color3.fromRGB(244, 244, 248), -- trim / beard
-        w = Color3.fromRGB(194, 200, 214), -- trim shadow
-        S = Color3.fromRGB(250, 206, 170), -- skin
-        s = Color3.fromRGB(214, 158, 122), -- skin shadow / closed eye
-        P = Color3.fromRGB(238, 128, 130), -- cheeks / nose
-        K = Color3.fromRGB(24, 20, 26),    -- eyes / mouth
-        B = Color3.fromRGB(50, 34, 30),    -- belt / boots
-        O = Color3.fromRGB(246, 198, 84),  -- buckle
+        k = Color3.fromRGB(30, 34, 48),    -- hat black / eyes / mouth / buttons
+        h = Color3.fromRGB(76, 86, 112),   -- hat highlight
+        R = Color3.fromRGB(214, 58, 64),   -- scarf
+        r = Color3.fromRGB(144, 34, 42),   -- scarf shadow
+        O = Color3.fromRGB(250, 200, 84),  -- buckle / gold
+        G = Color3.fromRGB(56, 150, 92),   -- holly
+        W = Color3.fromRGB(247, 249, 252), -- snow white
+        w = Color3.fromRGB(208, 220, 240), -- scarf knit / trim shade
+        c = Color3.fromRGB(184, 206, 232), -- snow shade
+        P = Color3.fromRGB(240, 144, 156), -- blush
+        N = Color3.fromRGB(244, 140, 52),  -- carrot
+        n = Color3.fromRGB(196, 98, 36),   -- carrot shade
+        T = Color3.fromRGB(110, 82, 58),   -- twig
     },
     base = {
-        "........................",
-        "...................WWW..",
-        "..................WWWWW.",
-        ".............RRRRRWWWWW.",
-        "...........RRRRRRrwwww..",
-        ".........RHHRRRRRr......",
-        ".......RHHRRRRRRRRr.....",
-        ".....RHHRRRRRRRRRRRr....",
-        "...WWWWWWWWWWWWWWWWWW...",
-        "..wwWWWWWWWWWWWWWWWWww..",
-        "....WSSSSSSSSSSSSSSW....",
-        "....WSSWWWSSSSWWWSSW....",
-        "....WSSSKKSPPSKKSSSW....",
-        ".....SPSSSSPPSSSSPS.....",
-        "....SWWWWWWWWWWWWWWS....",
-        "....WWWWWWKKKKWWWWWW....",
-        "...WWWWWWWWWWWWWWWWWW...",
-        "..RRwWWWWWWWWWWWWWWwRR..",
-        ".rRrwWWWWWWWWWWWWWWwrRr.",
-        "RRRrwWWWWWWWWWWWWWWwrRRR",
-        "RRRrRwWWWWWWWWWWWWwRrRRR",
-        "SSwWRRWWWWWWWWWWWWRRWwSS",
-        "SSwWRRRWWWWWWWWWWRRRWwSS",
-        ".rRRRRRRwWWWWWWwRRRRRRr.",
-        "rRRRRRRRRRRRRRRRRRRRRRRr",
-        "BBBBBBBBBBOOOOBBBBBBBBBB",
-        "WWWWWWWWWWWWWWWWWWWWWWWW",
-        ".wwwwwwwwwwwwwwwwwwwwww.",
-        "...BBBBBBB....BBBBBBB...",
-        "..BBBBBBBBB..BBBBBBBBB..",
+        "........khhhhkkkkk........",
+        "........khhhkkkkkk........",
+        "........khhkkkkkkk........",
+        "........kkkkkkkkkk........",
+        "........GGROOORRRr........",
+        "....khhhhkkkkkkkkkkkkk....",
+        "....kkkkkkkkkkkkkkkkkh....",
+        ".....WWWWWWWWWWWWWWWc.....",
+        "....WWWWWWWWWWWWWWWWWc....",
+        "....WWWWhkWWWWWhkWWWWc....",
+        "....WWWWkkWWWWWkkWWWWc....",
+        "....WWPPWWWNNNNnWPPWWc....",
+        ".....WWkWkWnnkWkWWWWc.....",
+        "......WWWWWWWWWWWWWc......",
+        ".......WWWWWWWWWWWc.......",
+        ".....rRRWRRRWRRRWRRRr.....",
+        ".....rRRwRRRwRRRwRRRr.....",
+        "......WWWWWWWWWWWRRr......",
+        ".....WWWWWWhkWWWWRRrc.....",
+        "....WWWWWWWkkWWWWRRrWc....",
+        "....WWWWWWWWWWWWWRRrWc....",
+        "...WWWWWWWWhkWWWWRWRWWc...",
+        "...WWWWWWWWkkWWWWWWWWWc...",
+        "..WWWWWWWWWWWWWWWWWWWWc...",
+        "..WWWWWWWWWhkWWWWWWWWWWc..",
+        "...cWWWWWWWkkWWWWWWWWWc...",
+        "....cWWWWWWWWWWccccccc....",
+        "......WWWWWWWWWccWWW......",
     },
-    -- Raised right arm for the wave frames (covers the hanging arm, adds the lifted sleeve).
-    wave = {
-        { 10, 21, 21, "s" }, { 10, 22, 23, "S" }, { 11, 21, 23, "S" },
-        { 12, 21, 22, "W" }, { 12, 23, 23, "w" },
-        { 13, 21, 22, "R" }, { 13, 23, 23, "r" },
-        { 14, 21, 23, "R" },
-        { 15, 21, 22, "R" }, { 15, 23, 23, "r" },
-        { 16, 21, 23, "R" },
-        { 17, 22, 22, "R" }, { 17, 23, 23, "r" },
-        { 18, 22, 23, "R" },
-        { 19, 20, 20, "R" }, { 20, 20, 20, "R" },
-        { 21, 20, 23, "R" }, { 22, 20, 23, "R" },
+    -- Left twig arm is always visible.
+    armL = {
+        { 3, 19 }, { 2, 19 }, { 1, 18 }, { 1, 17 }, { 0, 17 }, { 1, 19 },
     },
-    -- Closed right eye for the wink frame.
+    -- Right twig arm hanging down (idle frames).
+    armDown = {
+        { 22, 19 }, { 23, 19 }, { 24, 19 }, { 24, 20 }, { 25, 21 },
+    },
+    -- Right twig arm raised on wave frames.
+    armUp = {
+        { 22, 19 }, { 23, 18 }, { 23, 17 }, { 24, 16 }, { 24, 15 },
+        { 24, 14 }, { 24, 13 }, { 23, 13 }, { 25, 13 }, { 25, 15 },
+    },
+    -- Snow puffs kicked up at the feet on jump frames: { gridX, gridY }.
+    puff = {
+        { 1, 27 }, { 2, 26 }, { 23, 27 }, { 22, 26 },
+    },
+    -- Wink overlay: erase top row of the right eye (grid row 10, cols 16..17, 1-based).
     wink = {
-        { 12, 14, 15, "s" },
+        { 10, 16, 17, "W" },
     },
     frames = {
         { wave = false, wink = false, bob = 0 },
@@ -3253,31 +3374,42 @@ XMAS.santa = {
     },
 }
 
--- Pixel wreath for the bottom of the sidebar: 20x18 grid, 3 px per cell (60x54 px).
-XMAS.wreath = {
+-- Pixel-art Christmas tree with snow-dusted tiers, ornaments and a gold star
+-- that pulses in step with the frames.
+-- 20x22 grid, 3 px per cell (60x66 px), centered in the sidebar (x=40),
+-- bottom of the trunk lands at y=424.
+XMAS.tree = {
     cell = 3,
     x = 40,
-    y = 360,
-    colors = { G = XMAS.green, g = XMAS.pine, R = XMAS.red, r = XMAS.redDk, O = XMAS.gold },
+    y = 358,
+    colors = {
+        G = XMAS.green, g = XMAS.pine, W = XMAS.white, w = XMAS.whiteDk,
+        R = XMAS.red, O = XMAS.gold, I = XMAS.ice, V = XMAS.violet,
+        T = Color3.fromRGB(110, 72, 46), t = Color3.fromRGB(72, 46, 30),
+    },
     grid = {
-        "....................",
-        "......ggGOOGgg......",
-        "....ggGGGGGGGGgg....",
-        "...gGGGGGGGGGGGGg...",
-        "...gGGGGGGGGGGGGg...",
-        "..gGGRG......GRGGg..",
-        "..GGGG........GGGG..",
-        ".gGGGG........GGGGg.",
-        ".gOGGG........GGGOg.",
-        ".gGGGG........GGGGg.",
-        ".gGGGG........GGGGg.",
-        "..ggRgg......GGRGg..",
-        "..gggggG....GGGGGg..",
-        "...ggggGGGGGGGGGg...",
-        "....gg.RR..RR.Gg....",
-        ".....gRRrOOrRRg.....",
-        "......rRRrrRRr......",
-        "......Rr....rR......",
+        ".........OO.........",
+        ".......OOWWOO.......",
+        "........OOOO........",
+        ".........OO.........",
+        ".........WW.........",
+        "........WGGW........",
+        ".......wgROgw.......",
+        "........GGGG........",
+        "......WGGOGIGW......",
+        ".....wGGRGGGVGw.....",
+        "......gggggggg......",
+        "....WGGGGIGRGGGW....",
+        "...wGGGOGGGGGVGGw...",
+        "....ggggggRgOggg....",
+        "..WGGIGGGVGGGRGGOW..",
+        ".WGGGGGRGGGGIGGGGGW.",
+        "..wggOgggRggggVggw..",
+        ".WGRGGGIGGOGGGGRGOW.",
+        "...gggggggggggggg...",
+        ".........TT.........",
+        "........TTTT........",
+        "........tttt........",
     },
 }
 
@@ -3375,7 +3507,7 @@ local function mkSquare(rx, ry, w, h, color, z, corner)
     d.ZIndex = z or 50
     d.Visible = false
     if corner then pcall(function() d.Corner = corner end) end
-    local it = { d = d, rx = rx, ry = ry, w = w, h = h, show = true, vis = false, color = color, placed = false }
+    local it = { d = d, rx = rx, ry = ry, w = w, h = h, show = true, vis = false, color = color, placed = false, z = z or 50 }
     UI.items[#UI.items + 1] = it
     if color == COL.accent then UI.accentItems[#UI.accentItems + 1] = it end
     return it
@@ -3393,7 +3525,7 @@ local function mkText(rx, ry, text, color)
     d.Transparency = 1
     d.ZIndex = 56
     d.Visible = false
-    local it = { d = d, rx = rx, ry = ry, show = true, vis = false, color = color, text = text, placed = false }
+    local it = { d = d, rx = rx, ry = ry, show = true, vis = false, color = color, text = text, placed = false, z = 56 }
     UI.items[#UI.items + 1] = it
     if color == COL.accent then UI.accentItems[#UI.accentItems + 1] = it end
     return it
@@ -3428,50 +3560,17 @@ local function updateKeyLabel()
     end
 end
 
-function XMAS.mkBoth(rx, ry, w, h, color, z)
-    local it = mkSquare(rx, ry, w, h, color, z)
+function XMAS.mkBoth(rx, ry, w, h, color, z, corner)
+    local it = mkSquare(rx, ry, w, h, color, z, corner)
     it.both = true
     return it
 end
 
-function XMAS.buildSanta()
-    local SPC = XMAS.santa
-    UI.santa = { items = {}, frame = 0 }
-    local items = UI.santa.items
-    local function addRun(row, c0, c1, ch, tag)
-        local it = mkSquare(SPC.x + c0 * SPC.cell, SPC.y + row * SPC.cell, (c1 - c0 + 1) * SPC.cell, SPC.cell, SPC.colors[ch], 60)
-        it.both = true
-        it.sprTag = tag
-        it._sprRy = it.ry
-        if tag ~= "base" then it.d.ZIndex = 61 end
-        items[#items + 1] = it
-    end
-    local function addGrid(grid, tag)
-        for r = 1, #grid do
-            local line = grid[r]
-            local c = 1
-            while c <= #line do
-                local ch = string.sub(line, c, c)
-                if ch == "." then
-                    c = c + 1
-                else
-                    local c2 = c
-                    while c2 + 1 <= #line and string.sub(line, c2 + 1, c2 + 1) == ch do c2 = c2 + 1 end
-                    addRun(r - 1, c - 1, c2 - 1, ch, tag)
-                    c = c2 + 1
-                end
-            end
-        end
-    end
-    addGrid(SPC.base, "base")
-    for i = 1, #SPC.wave do addRun(SPC.wave[i][1], SPC.wave[i][2], SPC.wave[i][3], SPC.wave[i][4], "wave") end
-    for i = 1, #SPC.wink do addRun(SPC.wink[i][1], SPC.wink[i][2], SPC.wink[i][3], SPC.wink[i][4], "wink") end
-end
-
-function XMAS.buildWreath()
-    local W = XMAS.wreath
-    for r = 1, #W.grid do
-        local line = W.grid[r]
+-- Run-length encoder for pixel grids: one Drawing square per horizontal color run.
+-- tag is used by animated sprites ("base" + overlays); out collects the items.
+function XMAS.addRuns(grid, x, y, cell, colors, z, tag, out)
+    for r = 1, #grid do
+        local line = grid[r]
         local c = 1
         while c <= #line do
             local ch = string.sub(line, c, c)
@@ -3480,69 +3579,221 @@ function XMAS.buildWreath()
             else
                 local c2 = c
                 while c2 + 1 <= #line and string.sub(line, c2 + 1, c2 + 1) == ch do c2 = c2 + 1 end
-                XMAS.mkBoth(W.x + (c - 1) * W.cell, W.y + (r - 1) * W.cell, (c2 - c + 1) * W.cell, W.cell, W.colors[ch], 54)
+                local it = XMAS.mkBoth(x + (c - 1) * cell, y + (r - 1) * cell, (c2 - c + 1) * cell, cell, colors[ch], z)
+                if tag then
+                    it.hTag = tag
+                    it._hRx = it.rx
+                    it._hRy = it.ry
+                    if tag ~= "base" then it.d.ZIndex = z + 1 end
+                end
+                if out then out[#out + 1] = it end
                 c = c2 + 1
             end
         end
     end
 end
 
-function XMAS.buildTheme()
-    -- Candy-cane ribbon across the top edge, with a thin gold line under it.
-    local segs = 20
-    local sw = WIN_W / segs
-    for i = 0, segs - 1 do
-        XMAS.mkBoth(i * sw, 0, sw, 4, i % 2 == 0 and XMAS.red or XMAS.cream, 62)
-    end
-    XMAS.mkBoth(0, 4, WIN_W, 1, XMAS.gold, 62)
+-- Pixel snowman mascot on the top-left drift, with separate twig arms for the wave.
+-- Fairy-light colors: lit / dim pairs cycled along the left and right edges.
+XMAS.lightOn = { XMAS.red, XMAS.gold, XMAS.ice, XMAS.green, XMAS.violet }
+XMAS.lightOff = {
+    Color3.fromRGB(122, 34, 40), Color3.fromRGB(122, 98, 44),
+    Color3.fromRGB(64, 98, 122), Color3.fromRGB(30, 76, 48),
+    Color3.fromRGB(82, 68, 116),
+}
 
-    -- String of bulbs under the ribbon; they twinkle in step with Santa's frames.
-    UI.bulbs = {}
-    for i = 1, 12 do
-        local c = XMAS.bulbs[(i - 1) % #XMAS.bulbs + 1]
-        local it = XMAS.mkBoth(28 + (i - 1) * 60, 5, 5, 5, c[1], 63)
-        it.bulb = { on = c[1], off = c[2], idx = i }
-        UI.bulbs[#UI.bulbs + 1] = it
+function XMAS.buildMascot()
+    local M = XMAS.mascot
+    UI.mascot = { items = {}, frame = 0 }
+    local items = UI.mascot.items
+    XMAS.addRuns(M.base, M.x, M.y, M.cell, M.colors, 60, "base", items)
+    local function addCells(cells, tag, ch)
+        for i = 1, #cells do
+            local c = cells[i]
+            local it = XMAS.mkBoth(M.x + c[1] * M.cell, M.y + c[2] * M.cell, M.cell, M.cell, M.colors[ch], 61)
+            it.hTag = tag
+            it._hRx = it.rx
+            it._hRy = it.ry
+            it.d.ZIndex = 61
+            items[#items + 1] = it
+        end
     end
-
-    -- Sparse snow specks on the sidebar (behind buttons and text).
-    for i = 1, #XMAS.snow do
-        local s = XMAS.snow[i]
-        XMAS.mkBoth(s[1], s[2], s[3], s[3], i % 2 == 0 and XMAS.ice or XMAS.cream, 52)
+    addCells(M.armL, "armL", "T")
+    addCells(M.armDown, "armDown", "T")
+    addCells(M.armUp, "armUp", "T")
+    addCells(M.puff, "puff", "W")
+    -- Wink overlay rows: { gridRow, colFrom, colTo, colorChar } (1-based grid coords).
+    for i = 1, #M.wink do
+        local w = M.wink[i]
+        local it = XMAS.mkBoth(M.x + (w[2] - 1) * M.cell, M.y + (w[1] - 1) * M.cell, (w[3] - w[2] + 1) * M.cell, M.cell, M.colors[w[4]], 61)
+        it.hTag = "wink"
+        it._hRx = it.rx
+        it._hRy = it.ry
+        it.d.ZIndex = 61
+        items[#items + 1] = it
     end
-
-    XMAS.buildWreath()
 end
 
-function XMAS.applyBulbs(frameIdx)
-    if not UI.bulbs then return end
-    local phase = frameIdx % 2
-    for i = 1, #UI.bulbs do
-        local it = UI.bulbs[i]
-        local b = it.bulb
-        local lit = ((b.idx + phase) % 2) == 0
-        setColor(it, lit and b.on or b.off)
+-- Falling snow (with short trails), twinkling cross sparkles, and the
+-- twinkle-list registry shared with fairy lights and garland beads.
+function XMAS.buildWeather()
+    UI.twinklers = {}
+    UI.flakes = {}
+    for i = 1, #XMAS.flakes do
+        local fl = XMAS.flakes[i]
+        local it = XMAS.mkBoth(fl[1], fl[2], fl[4], fl[4], i % 2 == 0 and XMAS.white or XMAS.whiteDk, 56)
+        it.flk = { x = fl[1], y0 = fl[2], speed = fl[3], amp = fl[5], wob = fl[6], ph = fl[7] }
+        it.trail = XMAS.mkBoth(fl[1], fl[2] - 7, fl[4], 5, XMAS.whiteDk, 53)
+        UI.flakes[#UI.flakes + 1] = it
     end
+    UI.twinkles = {}
+    for i = 1, #XMAS.glints do
+        local g = XMAS.glints[i]
+        local h = XMAS.mkBoth(g[1] - 5, g[2] - 1, 10, 2, XMAS.twinkleOn, 64)
+        local v = XMAS.mkBoth(g[1] - 1, g[2] - 5, 2, 10, XMAS.twinkleOn, 64)
+        UI.twinkles[#UI.twinkles + 1] = { h = h, v = v, gx = g[1], gy = g[2], g = i - 1, phase = -1 }
+    end
+end
+
+-- Greeting, hanging fairy lights down both edges, and a gold bead garland.
+function XMAS.populateFestive()
+    local greeting = mkText(16, 332, "let it snow", COL.accent)
+    greeting.both = true
+    local tw = UI.twinklers
+    for i = 0, 6 do
+        local c = i % 5 + 1
+        local y = 44 + i * 52
+        local l = XMAS.mkBoth(5, y, 4, 4, XMAS.lightOn[c], 64)
+        l.tw = { on = XMAS.lightOn[c], off = XMAS.lightOff[c], phase = i % 2 }
+        tw[#tw + 1] = l
+        local r = XMAS.mkBoth(WIN_W - 9, y + 26, 4, 4, XMAS.lightOn[(c % 5) + 1], 64)
+        r.tw = { on = XMAS.lightOn[(c % 5) + 1], off = XMAS.lightOff[(c % 5) + 1], phase = (i + 1) % 2 }
+        tw[#tw + 1] = r
+    end
+    for i = 0, 8 do
+        local b = XMAS.mkBoth(170 + i * 66, 5, 6, 3, XMAS.gold, 64, 2)
+        b.tw = { on = XMAS.gold, off = XMAS.goldDim, phase = i % 2 }
+        tw[#tw + 1] = b
+    end
+end
+
+function XMAS.buildTheme()
+    -- Snow drift hugging the top edge: flat snow bar, rounded mounds.
+    XMAS.mkBoth(0, 0, WIN_W, 4, XMAS.ice, 62)
+    for i = 1, #XMAS.drift do
+        local d = XMAS.drift[i]
+        XMAS.mkBoth(d[1], 0, d[2], math.max(4, d[3] - 1), XMAS.white, 63, 4)
+    end
+    -- Icicles hanging below the drift, tapering from 3 px to 1 px.
+    for i = 1, #XMAS.icicles do
+        local ic = XMAS.icicles[i]
+        local x, segs = ic[1], ic[2]
+        XMAS.mkBoth(x, 4, 4, 3, XMAS.ice, 62)
+        if segs >= 2 then XMAS.mkBoth(x + 1, 7, 2, 3, XMAS.ice, 62) end
+        if segs >= 3 then XMAS.mkBoth(x + 1, 10, 2, 2, XMAS.white, 62) end
+        if segs >= 4 then XMAS.mkBoth(x + 2, 12, 1, 2, XMAS.white, 62) end
+    end
+    -- Pixel Christmas tree + pulsing star flare layered over its gold star.
+    local T = XMAS.tree
+    XMAS.addRuns(T.grid, T.x, T.y, T.cell, T.colors, 54, nil, nil)
+    UI.starV = XMAS.mkBoth(T.x + 9.5 * T.cell, T.y - 5, T.cell, 13, XMAS.goldSoft, 55)
+    UI.starH = XMAS.mkBoth(T.x + 5.5 * T.cell, T.y + 1.5 * T.cell, 13, T.cell, XMAS.goldSoft, 55)
+    XMAS.buildWeather()
 end
 
 function XMAS.applyFrame(idx)
-    local s = UI.santa
+    local s = UI.mascot
     if not s then return end
-    local f = XMAS.santa.frames[idx]
+    local f = XMAS.mascot.frames[idx]
     if not f then return end
     s.frame = idx
     for i = 1, #s.items do
         local it = s.items[i]
-        it.show = it.sprTag == "base"
-            or (it.sprTag == "wave" and f.wave)
-            or (it.sprTag == "wink" and f.wink)
-        local ry = it._sprRy + (f.bob or 0)
+        local tag = it.hTag
+        it.show = tag == "base"
+            or tag == "armL"
+            or (tag == "wink" and f.wink)
+            or (tag == "puff" and f.bob < 0)
+            or (tag == "armDown" and not f.wave)
+            or (tag == "armUp" and f.wave)
+        local ry = it._hRy
+        if tag ~= "puff" then ry = ry + (f.bob or 0) end
         if it.ry ~= ry then
             it.ry = ry
             it.placed = false
         end
     end
-    XMAS.applyBulbs(idx)
+end
+
+-- Called every frame while the UI is open: snow drifts down the right panel with
+-- short trails, sparkles pulse in 4 phases, fairy lights/beads twinkle, star flares.
+function XMAS.applyWeather(frameIdx, t)
+    local tw = UI.twinklers
+    if tw then
+        local phaseOn = frameIdx % 2 == 0
+        for i = 1, #tw do
+            local it = tw[i]
+            local d = it.tw
+            if d then
+                local on = phaseOn ~= (d.phase == 1)
+                setColor(it, on and d.on or d.off)
+            end
+        end
+    end
+    if UI.starV then
+        local full = frameIdx % 2 == 0
+        setShow(UI.starV, full)
+        setShow(UI.starH, full)
+        if full then setColor(UI.starV, XMAS.goldSoft) setColor(UI.starH, XMAS.gold) end
+    end
+    local flakes = UI.flakes
+    if flakes then
+        local span = WIN_H - 22
+        for i = 1, #flakes do
+            local it = flakes[i]
+            local f = it.flk
+            local y = 8 + (f.y0 + f.speed * t) % span
+            local x = f.x + math.sin(t * f.wob + f.ph) * f.amp
+            if math.abs(x - it.rx) > 0.01 or math.abs(y - it.ry) > 0.01 then
+                it.rx = x
+                it.ry = y
+                it.placed = false
+            end
+            local tr = it.trail
+            if tr then
+                local tx, ty = x, y - (it.h + 4)
+                if math.abs(tx - tr.rx) > 0.01 or math.abs(ty - tr.ry) > 0.01 then
+                    tr.rx = tx
+                    tr.ry = ty
+                    tr.placed = false
+                end
+                tr.show = y > 22
+            end
+        end
+    end
+    local twk = UI.twinkles
+    if twk then
+        for i = 1, #twk do
+            local g = twk[i]
+            local phase = (frameIdx + g.g) % 4
+            if g.phase ~= phase then
+                g.phase = phase
+                local full = phase == 2
+                local a, len = full and 3 or 2, full and 11 or 6
+                g.h.show = phase ~= 0
+                g.v.show = phase ~= 0
+                if phase ~= 0 then
+                    g.h.w, g.h.h = len, a
+                    g.h.d.Size = Vector2.new(len, a)
+                    g.h.rx, g.h.ry = g.gx - len / 2, g.gy - a / 2
+                    g.v.w, g.v.h = a, len
+                    g.v.d.Size = Vector2.new(a, len)
+                    g.v.rx, g.v.ry = g.gx - a / 2, g.gy - len / 2
+                    g.h.placed, g.v.placed = false, false
+                end
+            end
+        end
+    end
 end
 
 local function setRight(it, right, s)
@@ -3602,7 +3853,7 @@ local function makeBox(x, w)
 end
 
 local function applyResize()
-    -- The sidebar now carries a key button, greeting and wreath down to y~414,
+    -- The sidebar now carries a key button, greeting and the candy cane down to y~413,
     -- so the window cannot shrink below the default row count without clipping them.
     UI.rowsVis = math.clamp(UI.rowsVis or CFG.rows, CFG.rows, MAXROWS)
     local boxH = 22 + UI.rowsVis * ROW_H + 4
@@ -3783,7 +4034,6 @@ local function buildUI()
     UI.keyBtn.sq = both(mkSquare(15, 297, 84, 20, COL.btn, 53, 5))
     UI.keyBtn.tx = both(mkText(24, 300, keyName(CFG.toggleKey), COL.text))
     UI.buttons[#UI.buttons + 1] = UI.keyBtn
-    both(mkText(16, 336, "merry xmas", COL.accent))
     UI.filters = {}
     local fx = CX
     for i = 1, 8 do
@@ -3981,8 +4231,9 @@ local function buildUI()
         UI.sortApplied = saved.sortApplied == true
     end
     XMAS.buildTheme()
-    XMAS.buildSanta()
+    XMAS.buildMascot()
     XMAS.applyFrame(1)
+    XMAS.populateFestive()
     if SP then buildSpoofUI() end
     applyResize()
     S.uiDirty = true
@@ -4379,18 +4630,50 @@ local function refreshUI()
 end
 
 local function placeUI()
-    local moved = UI.moved
     UI.moved = false
     local spoofMode = UI.cat == "Spoof"
     for i = 1, #UI.items do
         local it = UI.items[i]
         local vis = UI.open and it.show
             and (it.both or (spoofMode and it.spoofOnly) or (not spoofMode and not it.spoofOnly))
-        if vis and (moved or not it.placed) then
-            it.d.Position = Vector2.new(UI.x + it.rx, UI.y + it.ry)
-            it.placed = true
-        elseif moved then
-            it.placed = false
+        if vis then
+            local px, py = UI.x + it.rx, UI.y + it.ry
+            if px ~= it._px or py ~= it._py then
+                it._px, it._py = px, py
+                it.d.Position = Vector2.new(px, py)
+                it.placed = true
+            end
+        end
+        if vis ~= it.vis then
+            it.vis = vis
+            it.d.Visible = vis
+        end
+    end
+end
+
+-- Fast path while dragging: every item rides the window rigidly by the drag
+-- delta snapshotted on mouse-down, PLUS any animation offset (rx/ry changes from
+-- snow, sparkles, mascot bob/wave) and visibility toggles, so nothing freezes
+-- and nothing detaches while the window moves.
+local function placeUIDrag()
+    local list = UI.dragList
+    if not list then return end
+    local ddx = UI.x - UI.dragStartX
+    local ddy = UI.y - UI.dragStartY
+    local spoofMode = UI.cat == "Spoof"
+    local open = UI.open
+    for i = 1, #list do
+        local it = list[i]
+        local vis = open and it.show
+            and (it.both or (spoofMode and it.spoofOnly) or (not spoofMode and not it.spoofOnly))
+        if vis then
+            local px = it._dpx + ddx + (it.rx - it._drx)
+            local py = it._dpy + ddy + (it.ry - it._dry)
+            if px ~= it._px or py ~= it._py then
+                it._px, it._py = px, py
+                it.d.Position = Vector2.new(px, py)
+                it.placed = true
+            end
         end
         if vis ~= it.vis then
             it.vis = vis
@@ -4430,6 +4713,8 @@ local function uiLoop()
                 uiWorld = nowDm
                 mouse = nil
                 dragging = false
+                UI.dragFast = false
+                UI.dragList = nil
                 UI.resizing = false
                 prevDown, prevDown2 = false, false
                 prevKeys = {}
@@ -4655,17 +4940,42 @@ local function uiLoop()
                     elseif lx >= 0 and lx <= WIN_W and ly >= 0 and ly <= 30 then
                         dragging = true
                         dox, doy = lx, ly
+                        UI.dragFast = true
+                        UI.dragStartX, UI.dragStartY = UI.x, UI.y
+                        UI.dragList = {}
+                        local dl = UI.dragList
+                        for i = 1, #UI.items do
+                            local it = UI.items[i]
+                            it._drx, it._dry = it.rx, it.ry
+                            if it.vis and it._px and it._py then
+                                it._dpx, it._dpy = it._px, it._py
+                            else
+                                it._dpx, it._dpy = UI.x + it.rx, UI.y + it.ry
+                            end
+                            dl[#dl + 1] = it
+                        end
                     end
                 end
                 if dragging then
                     if mdown and not locked then
                         local nx, ny = mx - dox, my - doy
+                        -- Keep a grabbable strip of the window on screen so it can never
+                        -- be dragged out of reach.
+                        local vs = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
+                        if vs and vs.X and vs.Y then
+                            nx = math.clamp(nx, 80 - WIN_W, math.max(80 - WIN_W, vs.X - 80))
+                            ny = math.clamp(ny, 0, math.max(0, vs.Y - 50))
+                        end
                         if nx ~= UI.x or ny ~= UI.y then
                             UI.x, UI.y = nx, ny
                             UI.moved = true
                         end
                     else
                         dragging = false
+                        UI.dragFast = false
+                        UI.dragList = nil
+                        UI.flushAt = os.clock() + 0.12
+                        UI.moved = true
                         saveUI()
                     end
                 end
@@ -4735,7 +5045,14 @@ local function uiLoop()
                 end
 
             else
-                dragging = false
+                if dragging or UI.dragFast then
+                    dragging = false
+                    UI.dragFast = false
+                    UI.dragList = nil
+                    UI.resizing = false
+                    UI.scrollDrag = nil
+                    UI.moved = true
+                end
             end
             prevDown = mdown
             prevDown2 = mdown2
@@ -4761,11 +5078,13 @@ local function uiLoop()
                 refreshAt = os.clock()
                 refreshUI()
             end
-            if UI.santa then
-                local sprIdx = math.floor(os.clock() / XMAS.santa.period) % #XMAS.santa.frames + 1
-                if UI.santa.frame ~= sprIdx then XMAS.applyFrame(sprIdx) end
+            if UI.mascot then
+                local t = os.clock()
+                local sprIdx = math.floor(t / XMAS.mascot.period) % #XMAS.mascot.frames + 1
+                if UI.mascot.frame ~= sprIdx then XMAS.applyFrame(sprIdx, t) end
+                XMAS.applyWeather(sprIdx, t)
             end
-            placeUI()
+            if UI.dragFast then placeUIDrag() else placeUI() end
     end
 
     local uiConn = nil
@@ -4779,10 +5098,12 @@ local function uiLoop()
                 if c then pcall(function() c:Disconnect() end) end
                 return
             end
-            -- Heartbeat fires every rendered frame; the UI only needs ~30 Hz. Uncapped, a drag
-            -- rewrote 130+ Drawing positions per frame and made the game feel laggy.
+            -- Heartbeat fires every rendered frame; idle UI is throttled to ~30 Hz.
+            -- Dragging, resizing, scroll-dragging and a short flush after release run
+            -- at full frame rate through the cheap drag path (delta positions only).
             local now = os.clock()
-            if now - lastUiAt < 0.033 then return end
+            local fast = UI.dragFast or UI.resizing or UI.scrollDrag ~= nil or (UI.flushAt and now < UI.flushAt)
+            if not fast and now - lastUiAt < 0.033 then return end
             lastUiAt = now
             local ok, err = pcall(uiFrame)
             if not ok then log("ui error: %s", tostring(err)) end
