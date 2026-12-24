@@ -3126,19 +3126,81 @@ local COL = {
     bright = Color3.fromRGB(234, 234, 234),
     text = Color3.fromRGB(164, 164, 164),
     dim = Color3.fromRGB(100, 100, 100),
-    accent = Color3.fromRGB(195, 129, 133),
+    accent = Color3.fromRGB(216, 72, 78),
     warn = Color3.fromRGB(206, 164, 62),
     bad = Color3.fromRGB(214, 86, 86),
 }
 
+-- Christmas accent palette: candy red, pine green, gold, ice blue, sugar plum.
 local ACCENTS = {
-    Color3.fromRGB(195, 129, 133),
-    Color3.fromRGB(94, 196, 220),
-    Color3.fromRGB(150, 210, 90),
-    Color3.fromRGB(230, 180, 80),
-    Color3.fromRGB(170, 130, 240),
+    Color3.fromRGB(216, 72, 78),
+    Color3.fromRGB(86, 182, 112),
+    Color3.fromRGB(240, 198, 92),
+    Color3.fromRGB(120, 202, 238),
+    Color3.fromRGB(190, 128, 220),
 }
 S.accentIdx = 1
+
+-- ===== Christmas sprite: pixel-art Santa perched on the window top edge =====
+-- 18x26 grid, 4 px per cell. Base frame is stored as horizontal runs, so the whole
+-- sprite costs ~60 Drawing squares instead of one per pixel. Wave/wink frames are
+-- small overlays over the base. Frames tick at ~1.2 fps for a chunky pixel idle.
+local SPR_CELL = 4
+local SPR_X, SPR_Y = 250, -102
+local SPR_PERIOD = 0.8
+local SPR_COLORS = {
+    R = Color3.fromRGB(202, 46, 52),   -- suit red
+    W = Color3.fromRGB(238, 240, 244), -- trim / beard
+    S = Color3.fromRGB(250, 206, 170), -- skin
+    P = Color3.fromRGB(238, 128, 128), -- cheeks
+    K = Color3.fromRGB(24, 20, 24),    -- eyes / mouth
+    B = Color3.fromRGB(52, 36, 30),    -- belt
+    O = Color3.fromRGB(245, 198, 84),  -- buckle
+}
+local SANTA_BASE = {
+    "..................",
+    "...WW.............",
+    "..WWWW............",
+    "..WWWW...RRRR.....",
+    "...WW..RRRRRRR....",
+    ".......RRRRRRRR...",
+    "......RRRRRRRRRR..",
+    ".....RRRRRRRRRRRR.",
+    "....RRRRRRRRRRRRR.",
+    "..WWWWWWWWWWWWWW..",
+    "...SSSSSSSSSSSS...",
+    "...SSSSSSSSSSSS...",
+    "...SSKKSSSSKKSS...",
+    "...SSSSSSSSSSSS...",
+    "...PSSSSSSSSSSP...",
+    "...SSSSSSSSSSSS...",
+    "..WWWWWWWWWWWWWW..",
+    "..WWWWWKKKKWWWWW..",
+    "..WWWWWWWWWWWWWW..",
+    ".RWWWWWWWWWWWWWWR.",
+    "RRRWWWWWWWWWWWWRRR",
+    "SSRRWWWWWWWWWWRRSS",
+    "RRRRRWWWWWWWWRRRRR",
+    "RRRRRRWWWWWWRRRRRR",
+    "BBBBBBBOOOOBBBBBBB",
+    "WWWWWWWWWWWWWWWWWW",
+}
+-- Raised waving arm (left edge, rows 9..19).
+local SPR_WAVE = {
+    { 9, 0, 1, "S" }, { 10, 0, 1, "S" }, { 11, 0, 1, "W" },
+    { 12, 0, 1, "R" }, { 13, 0, 1, "R" }, { 14, 0, 1, "R" }, { 15, 0, 1, "R" },
+    { 16, 0, 1, "R" }, { 17, 0, 1, "R" }, { 18, 0, 1, "R" }, { 19, 0, 1, "R" },
+}
+-- Closed right eye for the wink frame.
+local SPR_WINK = {
+    { 12, 11, 12, "S" },
+}
+local SPR_FRAMES = {
+    { wave = false, wink = false, bob = 0 },
+    { wave = true,  wink = false, bob = -SPR_CELL },
+    { wave = false, wink = true,  bob = 0 },
+    { wave = true,  wink = false, bob = -SPR_CELL },
+}
 
 local KEY_NAMES = {
     [0x08] = "Backspace", [0x09] = "Tab", [0x0D] = "Enter", [0x10] = "Shift",
@@ -3284,6 +3346,55 @@ local function updateKeyLabel()
     else
         setText(UI.keyBtn.tx, keyName(CFG.toggleKey))
         setColor(UI.keyBtn.tx, UI.hover == UI.keyBtn and COL.bright or COL.text)
+    end
+end
+
+local function buildSanta()
+    UI.santa = { items = {}, frame = 0 }
+    local items = UI.santa.items
+    local function addRun(row, c0, c1, ch, tag)
+        local it = mkSquare(SPR_X + c0 * SPR_CELL, SPR_Y + row * SPR_CELL, (c1 - c0 + 1) * SPR_CELL, SPR_CELL, SPR_COLORS[ch], 60)
+        it.both = true
+        it.sprTag = tag
+        it._sprRy = it.ry
+        if tag ~= "base" then it.d.ZIndex = 61 end
+        items[#items + 1] = it
+    end
+    for r = 1, #SANTA_BASE do
+        local line = SANTA_BASE[r]
+        local c = 1
+        while c <= #line do
+            local ch = string.sub(line, c, c)
+            if ch == "." then
+                c = c + 1
+            else
+                local c2 = c
+                while c2 + 1 <= #line and string.sub(line, c2 + 1, c2 + 1) == ch do c2 = c2 + 1 end
+                addRun(r - 1, c - 1, c2 - 1, ch, "base")
+                c = c2 + 1
+            end
+        end
+    end
+    for i = 1, #SPR_WAVE do addRun(SPR_WAVE[i][1], SPR_WAVE[i][2], SPR_WAVE[i][3], SPR_WAVE[i][4], "wave") end
+    for i = 1, #SPR_WINK do addRun(SPR_WINK[i][1], SPR_WINK[i][2], SPR_WINK[i][3], SPR_WINK[i][4], "wink") end
+end
+
+local function applySantaFrame(idx)
+    local s = UI.santa
+    if not s then return end
+    local f = SPR_FRAMES[idx]
+    if not f then return end
+    s.frame = idx
+    for i = 1, #s.items do
+        local it = s.items[i]
+        it.show = it.sprTag == "base"
+            or (it.sprTag == "wave" and f.wave)
+            or (it.sprTag == "wink" and f.wink)
+        local ry = it._sprRy + (f.bob or 0)
+        if it.ry ~= ry then
+            it.ry = ry
+            it.placed = false
+        end
     end
 end
 
@@ -3523,6 +3634,7 @@ local function buildUI()
     UI.keyBtn.sq = both(mkSquare(15, 297, 84, 20, COL.btn, 53, 5))
     UI.keyBtn.tx = both(mkText(24, 300, keyName(CFG.toggleKey), COL.text))
     UI.buttons[#UI.buttons + 1] = UI.keyBtn
+    both(mkText(16, 336, "merry xmas", COL.accent))
     UI.filters = {}
     local fx = CX
     for i = 1, 8 do
@@ -3719,6 +3831,8 @@ local function buildUI()
     if saved then
         UI.sortApplied = saved.sortApplied == true
     end
+    buildSanta()
+    applySantaFrame(1)
     if SP then buildSpoofUI() end
     applyResize()
     S.uiDirty = true
@@ -4496,6 +4610,10 @@ local function uiLoop()
             if S.uiDirty or os.clock() - refreshAt > (UI.open and 0.5 or 1) then
                 refreshAt = os.clock()
                 refreshUI()
+            end
+            if UI.santa then
+                local sprIdx = math.floor(os.clock() / SPR_PERIOD) % #SPR_FRAMES + 1
+                if UI.santa.frame ~= sprIdx then applySantaFrame(sprIdx) end
             end
             placeUI()
     end
