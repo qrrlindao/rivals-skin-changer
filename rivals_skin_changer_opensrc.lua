@@ -10,7 +10,7 @@ end
 local LOAD_TOKEN = {}
 
 local CFG = {
-    toggleKey = 0xA1,
+    toggleKey = 0x2D, -- Insert; rebindable in the UI, saved in ui.txt
     dir = "rivals_skins",
     allowMisfit = true,
     rows = 14,
@@ -3140,8 +3140,48 @@ local ACCENTS = {
 }
 S.accentIdx = 1
 
+local KEY_NAMES = {
+    [0x08] = "Backspace", [0x09] = "Tab", [0x0D] = "Enter", [0x10] = "Shift",
+    [0x11] = "Ctrl", [0x12] = "Alt", [0x13] = "Pause", [0x14] = "Caps Lock",
+    [0x1B] = "Escape", [0x20] = "Space", [0x21] = "Page Up", [0x22] = "Page Down",
+    [0x23] = "End", [0x24] = "Home", [0x25] = "Left", [0x26] = "Up",
+    [0x27] = "Right", [0x28] = "Down", [0x2C] = "Print Screen", [0x2D] = "Insert",
+    [0x2E] = "Delete", [0x90] = "Num Lock", [0x91] = "Scroll Lock",
+    [0xA0] = "Left Shift", [0xA1] = "Right Shift", [0xA2] = "Left Ctrl", [0xA3] = "Right Ctrl",
+    [0xA4] = "Left Alt", [0xA5] = "Right Alt",
+    [0xBA] = ";", [0xBB] = "=", [0xBC] = ",", [0xBD] = "-", [0xBE] = ".",
+    [0xBF] = "/", [0xC0] = "`", [0xDB] = "[", [0xDC] = "\\", [0xDD] = "]",
+    [0xDE] = "'",
+}
+
+local function keyName(vk)
+    local n = KEY_NAMES[vk]
+    if n then return n end
+    if vk >= 0x70 and vk <= 0x87 then return "F" .. (vk - 0x6F) end
+    if vk >= 0x60 and vk <= 0x69 then return "Num " .. (vk - 0x60) end
+    if vk >= 0x41 and vk <= 0x5A then return string.char(vk) end
+    if vk >= 0x30 and vk <= 0x39 then return string.char(vk) end
+    return string.format("Key 0x%02X", vk)
+end
+
+-- Every key the capture pass polls while waiting for a new menu key.
+local CAPTURE_KEYS = { 0x1B }
+do
+    for vk = 0x30, 0x39 do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
+    for vk = 0x41, 0x5A do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
+    for vk = 0x60, 0x6F do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
+    for vk = 0x70, 0x87 do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
+    local extra = {
+        0x08, 0x09, 0x0D, 0x10, 0x11, 0x12, 0x13, 0x14, 0x20, 0x21, 0x22, 0x23,
+        0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E, 0x90, 0x91,
+        0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
+        0xC0, 0xDB, 0xDC, 0xDD, 0xDE,
+    }
+    for i = 1, #extra do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = extra[i] end
+end
+
 local function saveUI()
-    pcall(writefile, CFG.dir .. "/ui.txt", string.format("%d %d %d %d 0 %d %d", UI.x, UI.y, S.accentIdx or 1, UI.open and 1 or 0, UI.sortApplied and 1 or 0, UI.rowsVis or CFG.rows))
+    pcall(writefile, CFG.dir .. "/ui.txt", string.format("%d %d %d %d 0 %d %d %d", UI.x, UI.y, S.accentIdx or 1, UI.open and 1 or 0, UI.sortApplied and 1 or 0, UI.rowsVis or CFG.rows, CFG.toggleKey))
 end
 
 local function loadUI()
@@ -3154,7 +3194,8 @@ local function loadUI()
     local idx = math.clamp(v[3] or 1, 1, #ACCENTS)
     S.accentIdx = idx
     COL.accent = ACCENTS[idx]
-    return { x = v[1], y = v[2], open = v[4] == 1, sortApplied = v[6] == 1, rowsVis = math.clamp(v[7] or 14, 8, 22) }
+    if v[8] and v[8] > 0 and v[8] < 255 then CFG.toggleKey = math.floor(v[8]) end
+    return { x = v[1], y = v[2], sortApplied = v[6] == 1, rowsVis = math.clamp(v[7] or 14, 8, 22) }
 end
 
 local function setAccent(idx)
@@ -3233,6 +3274,17 @@ end
 
 local function setShow(it, b)
     it.show = b
+end
+
+local function updateKeyLabel()
+    if not UI.keyBtn then return end
+    if UI.capturing then
+        setText(UI.keyBtn.tx, "press a key...")
+        setColor(UI.keyBtn.tx, COL.accent)
+    else
+        setText(UI.keyBtn.tx, keyName(CFG.toggleKey))
+        setColor(UI.keyBtn.tx, UI.hover == UI.keyBtn and COL.bright or COL.text)
+    end
 end
 
 local function setRight(it, right, s)
@@ -3455,6 +3507,23 @@ local function buildUI()
         S.uiDirty = true
         saveUI()
     end)
+
+    -- Menu key rebind: click, then press any key. Escape cancels.
+    both(mkText(16, 280, "menu key", COL.dim))
+    UI.keyBtn = { rx = 14, ry = 296, w = 124, h = 22, on = true, shared = true }
+    UI.keyBtn.fn = function()
+        if SP then SP.cancelEdit() end
+        UI.capturing = true
+        UI.captureAt = os.clock() + 0.2
+        X.focus = false
+        S.uiDirty = true
+        updateKeyLabel()
+    end
+    UI.keyBtn.edge = both(mkSquare(14, 296, 124, 22, COL.edge, 52, 6))
+    UI.keyBtn.sq = both(mkSquare(15, 297, 122, 20, COL.btn, 53, 5))
+    UI.keyBtn.tx = both(mkText(24, 300, keyName(CFG.toggleKey), COL.text))
+    UI.buttons[#UI.buttons + 1] = UI.keyBtn
+    both(mkText(16, 326, "click, then press", COL.dim))
     UI.filters = {}
     local fx = CX
     for i = 1, 8 do
@@ -3656,7 +3725,8 @@ local function buildUI()
     S.uiDirty = true
     if saved and vs and saved.x >= 0 and saved.y >= 0 and saved.x + 80 < vs.X and saved.y + 40 < vs.Y then
         UI.x, UI.y = saved.x, saved.y
-        UI.open = saved.open
+        -- The saved open/closed flag is intentionally ignored: every execution starts visible.
+        UI.open = CFG.startOpen
     elseif vs and vs.X and vs.X > WIN_W and vs.Y > WIN_H then
         UI.x = math.floor((vs.X - WIN_W) / 2)
         UI.y = math.floor((vs.Y - WIN_H) / 2)
@@ -3719,6 +3789,11 @@ local function refreshSpoof()
         setShow(b.line, active)
         setShow(b.sq, active or hov == b)
         setColor(b.sq, active and COL.rowSel or COL.rowHover)
+    end
+    if UI.keyBtn then
+        local hot = hov == UI.keyBtn
+        setColor(UI.keyBtn.sq, hot and COL.btnHover or COL.btn)
+        if not UI.capturing then setColor(UI.keyBtn.tx, hot and COL.bright or COL.text) end
     end
     for i = 1, #SP_LABELS do
         local b = UI.spRows[i]
@@ -4004,6 +4079,11 @@ local function refreshUI()
         setColor(b.sq, UI.hover == b and COL.btnHover or COL.btn)
         setColor(b.tx, UI.hover == b and COL.bright or COL.text)
     end
+    if UI.keyBtn then
+        local hot = UI.hover == UI.keyBtn
+        setColor(UI.keyBtn.sq, hot and COL.btnHover or COL.btn)
+        if not UI.capturing then setColor(UI.keyBtn.tx, hot and COL.bright or COL.text) end
+    end
 
     styleScroll(UI.wTrack, UI.wThumb, wpages, UI.wpage)
     styleScroll(UI.sTrack, UI.sThumb, spages, UI.spage)
@@ -4097,7 +4177,36 @@ local function uiLoop()
                 if not mouse then return end
             end
             local active = isrbxactive() == true
-            local toggled = edge(CFG.toggleKey)
+            local capturingNow = UI.capturing == true
+            if capturingNow then
+                if os.clock() < (UI.captureAt or 0) then
+                    -- Arming window: sync held keys so a key already down is not captured.
+                    for i = 1, #CAPTURE_KEYS do edge(CAPTURE_KEYS[i]) end
+                else
+                    local hit = nil
+                    for i = 1, #CAPTURE_KEYS do
+                        local vk = CAPTURE_KEYS[i]
+                        if edge(vk) then
+                            hit = vk
+                            break
+                        end
+                    end
+                    if hit then
+                        UI.capturing = false
+                        if hit ~= 0x1B then
+                            CFG.toggleKey = hit
+                            -- Keep the freshly bound key from toggling on the same/next frame.
+                            prevKeys[hit] = true
+                            X.focus = false
+                            saveUI()
+                            if type(notify) == "function" then pcall(notify, "menu key set: " .. keyName(hit), "Rivals Skins", 2) end
+                        end
+                        S.uiDirty = true
+                        updateKeyLabel()
+                    end
+                end
+            end
+            local toggled = (not capturingNow) and edge(CFG.toggleKey)
             if toggled and active then
                 UI.open = not UI.open
                 X.focus = false
@@ -4176,7 +4285,7 @@ local function uiLoop()
                     end
                 end
 
-                if not X.focus and not locked then
+                if not X.focus and not locked and not UI.capturing then
                     if UI.cat == "Spoof" then
                         if SP then SP.keyInput() end
                     else
