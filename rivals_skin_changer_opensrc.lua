@@ -3113,22 +3113,23 @@ function X.visibleSkins(sel, kind)
     return out
 end
 
+-- Christmas palette: deep pine greens, warm cream text, cranberry selection, gold trim.
 local COL = {
-    black = Color3.fromRGB(0, 0, 0),
-    edge = Color3.fromRGB(36, 36, 36),
-    bg = Color3.fromRGB(14, 14, 14),
-    side = Color3.fromRGB(17, 17, 17),
-    box = Color3.fromRGB(17, 17, 17),
-    rowHover = Color3.fromRGB(27, 27, 27),
-    rowSel = Color3.fromRGB(34, 34, 34),
-    btn = Color3.fromRGB(27, 27, 27),
-    btnHover = Color3.fromRGB(38, 38, 38),
-    bright = Color3.fromRGB(234, 234, 234),
-    text = Color3.fromRGB(164, 164, 164),
-    dim = Color3.fromRGB(100, 100, 100),
+    black = Color3.fromRGB(3, 12, 8),
+    edge = Color3.fromRGB(54, 104, 76),
+    bg = Color3.fromRGB(11, 28, 20),
+    side = Color3.fromRGB(17, 42, 30),
+    box = Color3.fromRGB(7, 21, 15),
+    rowHover = Color3.fromRGB(26, 62, 44),
+    rowSel = Color3.fromRGB(78, 32, 36),
+    btn = Color3.fromRGB(24, 58, 41),
+    btnHover = Color3.fromRGB(38, 86, 60),
+    bright = Color3.fromRGB(252, 244, 226),
+    text = Color3.fromRGB(210, 226, 212),
+    dim = Color3.fromRGB(126, 158, 136),
     accent = Color3.fromRGB(216, 72, 78),
-    warn = Color3.fromRGB(206, 164, 62),
-    bad = Color3.fromRGB(214, 86, 86),
+    warn = Color3.fromRGB(244, 196, 84),
+    bad = Color3.fromRGB(255, 110, 92),
 }
 
 -- Christmas accent palette: candy red, pine green, gold, ice blue, sugar plum.
@@ -3141,65 +3142,143 @@ local ACCENTS = {
 }
 S.accentIdx = 1
 
--- ===== Christmas sprite: pixel-art Santa perched on the window top edge =====
--- 18x26 grid, 4 px per cell. Base frame is stored as horizontal runs, so the whole
--- sprite costs ~60 Drawing squares instead of one per pixel. Wave/wink frames are
--- small overlays over the base. Frames tick at ~1.2 fps for a chunky pixel idle.
-local SPR_CELL = 4
-local SPR_X, SPR_Y = 250, -102
-local SPR_PERIOD = 0.8
-local SPR_COLORS = {
-    R = Color3.fromRGB(202, 46, 52),   -- suit red
-    W = Color3.fromRGB(238, 240, 244), -- trim / beard
-    S = Color3.fromRGB(250, 206, 170), -- skin
-    P = Color3.fromRGB(238, 128, 128), -- cheeks
-    K = Color3.fromRGB(24, 20, 24),    -- eyes / mouth
-    B = Color3.fromRGB(52, 36, 30),    -- belt
-    O = Color3.fromRGB(245, 198, 84),  -- buckle
+-- ===== Christmas theme data + builders =====
+-- Everything holiday-related lives in one table to keep the chunk's local
+-- register count under Luau's 200 limit (a flat pile of locals overflows it).
+-- Fixed palette is kept distinct from ACCENTS so accent swatches never repaint
+-- the ribbon, bulbs, wreath or Santa.
+local XMAS = {
+    red = Color3.fromRGB(228, 62, 68),
+    redDk = Color3.fromRGB(148, 32, 38),
+    cream = Color3.fromRGB(246, 238, 216),
+    gold = Color3.fromRGB(250, 206, 86),
+    green = Color3.fromRGB(60, 146, 90),
+    pine = Color3.fromRGB(24, 88, 56),
+    ice = Color3.fromRGB(140, 212, 244),
 }
-local SANTA_BASE = {
-    "..................",
-    "...WW.............",
-    "..WWWW............",
-    "..WWWW...RRRR.....",
-    "...WW..RRRRRRR....",
-    ".......RRRRRRRR...",
-    "......RRRRRRRRRR..",
-    ".....RRRRRRRRRRRR.",
-    "....RRRRRRRRRRRRR.",
-    "..WWWWWWWWWWWWWW..",
-    "...SSSSSSSSSSSS...",
-    "...SSSSSSSSSSSS...",
-    "...SSKKSSSSKKSS...",
-    "...SSSSSSSSSSSS...",
-    "...PSSSSSSSSSSP...",
-    "...SSSSSSSSSSSS...",
-    "..WWWWWWWWWWWWWW..",
-    "..WWWWWKKKKWWWWW..",
-    "..WWWWWWWWWWWWWW..",
-    ".RWWWWWWWWWWWWWWR.",
-    "RRRWWWWWWWWWWWWRRR",
-    "SSRRWWWWWWWWWWRRSS",
-    "RRRRRWWWWWWWWRRRRR",
-    "RRRRRRWWWWWWRRRRRR",
-    "BBBBBBBOOOOBBBBBBB",
-    "WWWWWWWWWWWWWWWWWW",
+
+-- Bulb pairs: { lit color, dim color }.
+XMAS.bulbs = {
+    { XMAS.gold, Color3.fromRGB(124, 98, 42) },
+    { XMAS.red, Color3.fromRGB(118, 34, 38) },
+    { XMAS.green, Color3.fromRGB(32, 76, 48) },
+    { XMAS.ice, Color3.fromRGB(68, 104, 122) },
 }
--- Raised waving arm (left edge, rows 9..19).
-local SPR_WAVE = {
-    { 9, 0, 1, "S" }, { 10, 0, 1, "S" }, { 11, 0, 1, "W" },
-    { 12, 0, 1, "R" }, { 13, 0, 1, "R" }, { 14, 0, 1, "R" }, { 15, 0, 1, "R" },
-    { 16, 0, 1, "R" }, { 17, 0, 1, "R" }, { 18, 0, 1, "R" }, { 19, 0, 1, "R" },
+
+-- Snow specks scattered down the sidebar: { x, y, size }.
+XMAS.snow = {
+    { 6, 44, 2 }, { 132, 22, 3 }, { 128, 76, 2 }, { 8, 128, 2 },
+    { 134, 168, 2 }, { 10, 214, 3 }, { 130, 250, 2 }, { 8, 322, 2 },
+    { 58, 342, 2 }, { 116, 346, 2 }, { 12, 360, 3 }, { 22, 408, 2 },
+    { 124, 400, 3 }, { 78, 420, 2 }, { 108, 424, 2 }, { 6, 388, 2 },
 }
--- Closed right eye for the wink frame.
-local SPR_WINK = {
-    { 12, 11, 12, "S" },
+
+-- Pixel-art Santa standing on the top-left window edge.
+-- 24x30 grid, 4 px per cell (96x120 px). The base frame is stored as horizontal
+-- runs, so the sprite costs ~142 Drawing squares instead of one per pixel.
+-- Wave and wink are small overlay runs drawn at ZIndex 61 over the base frame.
+-- Frames tick at ~1.2 fps for a chunky pixel idle.
+XMAS.santa = {
+    cell = 4,
+    x = 16,
+    y = -112,
+    period = 0.8,
+    colors = {
+        R = Color3.fromRGB(202, 46, 52),   -- suit red
+        r = Color3.fromRGB(138, 26, 36),   -- suit shadow
+        H = Color3.fromRGB(232, 84, 84),   -- hat highlight
+        W = Color3.fromRGB(244, 244, 248), -- trim / beard
+        w = Color3.fromRGB(194, 200, 214), -- trim shadow
+        S = Color3.fromRGB(250, 206, 170), -- skin
+        s = Color3.fromRGB(214, 158, 122), -- skin shadow / closed eye
+        P = Color3.fromRGB(238, 128, 130), -- cheeks / nose
+        K = Color3.fromRGB(24, 20, 26),    -- eyes / mouth
+        B = Color3.fromRGB(50, 34, 30),    -- belt / boots
+        O = Color3.fromRGB(246, 198, 84),  -- buckle
+    },
+    base = {
+        "........................",
+        "...................WWW..",
+        "..................WWWWW.",
+        ".............RRRRRWWWWW.",
+        "...........RRRRRRrwwww..",
+        ".........RHHRRRRRr......",
+        ".......RHHRRRRRRRRr.....",
+        ".....RHHRRRRRRRRRRRr....",
+        "...WWWWWWWWWWWWWWWWWW...",
+        "..wwWWWWWWWWWWWWWWWWww..",
+        "....WSSSSSSSSSSSSSSW....",
+        "....WSSWWWSSSSWWWSSW....",
+        "....WSSSKKSPPSKKSSSW....",
+        ".....SPSSSSPPSSSSPS.....",
+        "....SWWWWWWWWWWWWWWS....",
+        "....WWWWWWKKKKWWWWWW....",
+        "...WWWWWWWWWWWWWWWWWW...",
+        "..RRwWWWWWWWWWWWWWWwRR..",
+        ".rRrwWWWWWWWWWWWWWWwrRr.",
+        "RRRrwWWWWWWWWWWWWWWwrRRR",
+        "RRRrRwWWWWWWWWWWWWwRrRRR",
+        "SSwWRRWWWWWWWWWWWWRRWwSS",
+        "SSwWRRRWWWWWWWWWWRRRWwSS",
+        ".rRRRRRRwWWWWWWwRRRRRRr.",
+        "rRRRRRRRRRRRRRRRRRRRRRRr",
+        "BBBBBBBBBBOOOOBBBBBBBBBB",
+        "WWWWWWWWWWWWWWWWWWWWWWWW",
+        ".wwwwwwwwwwwwwwwwwwwwww.",
+        "...BBBBBBB....BBBBBBB...",
+        "..BBBBBBBBB..BBBBBBBBB..",
+    },
+    -- Raised right arm for the wave frames (covers the hanging arm, adds the lifted sleeve).
+    wave = {
+        { 10, 21, 21, "s" }, { 10, 22, 23, "S" }, { 11, 21, 23, "S" },
+        { 12, 21, 22, "W" }, { 12, 23, 23, "w" },
+        { 13, 21, 22, "R" }, { 13, 23, 23, "r" },
+        { 14, 21, 23, "R" },
+        { 15, 21, 22, "R" }, { 15, 23, 23, "r" },
+        { 16, 21, 23, "R" },
+        { 17, 22, 22, "R" }, { 17, 23, 23, "r" },
+        { 18, 22, 23, "R" },
+        { 19, 20, 20, "R" }, { 20, 20, 20, "R" },
+        { 21, 20, 23, "R" }, { 22, 20, 23, "R" },
+    },
+    -- Closed right eye for the wink frame.
+    wink = {
+        { 12, 14, 15, "s" },
+    },
+    frames = {
+        { wave = false, wink = false, bob = 0 },
+        { wave = true,  wink = false, bob = -4 },
+        { wave = false, wink = true,  bob = 0 },
+        { wave = true,  wink = false, bob = -4 },
+    },
 }
-local SPR_FRAMES = {
-    { wave = false, wink = false, bob = 0 },
-    { wave = true,  wink = false, bob = -SPR_CELL },
-    { wave = false, wink = true,  bob = 0 },
-    { wave = true,  wink = false, bob = -SPR_CELL },
+
+-- Pixel wreath for the bottom of the sidebar: 20x18 grid, 3 px per cell (60x54 px).
+XMAS.wreath = {
+    cell = 3,
+    x = 40,
+    y = 360,
+    colors = { G = XMAS.green, g = XMAS.pine, R = XMAS.red, r = XMAS.redDk, O = XMAS.gold },
+    grid = {
+        "....................",
+        "......ggGOOGgg......",
+        "....ggGGGGGGGGgg....",
+        "...gGGGGGGGGGGGGg...",
+        "...gGGGGGGGGGGGGg...",
+        "..gGGRG......GRGGg..",
+        "..GGGG........GGGG..",
+        ".gGGGG........GGGGg.",
+        ".gOGGG........GGGOg.",
+        ".gGGGG........GGGGg.",
+        ".gGGGG........GGGGg.",
+        "..ggRgg......GGRGg..",
+        "..gggggG....GGGGGg..",
+        "...ggggGGGGGGGGGg...",
+        "....gg.RR..RR.Gg....",
+        ".....gRRrOOrRRg.....",
+        "......rRRrrRRr......",
+        "......Rr....rR......",
+    },
 }
 
 local KEY_NAMES = {
@@ -3257,7 +3336,7 @@ local function loadUI()
     S.accentIdx = idx
     COL.accent = ACCENTS[idx]
     if v[8] and v[8] > 0 and v[8] < 255 then CFG.toggleKey = math.floor(v[8]) end
-    return { x = v[1], y = v[2], sortApplied = v[6] == 1, rowsVis = math.clamp(v[7] or 14, 8, 22) }
+    return { x = v[1], y = v[2], sortApplied = v[6] == 1, rowsVis = math.clamp(v[7] or 14, CFG.rows, 22) }
 end
 
 local function setAccent(idx)
@@ -3349,19 +3428,50 @@ local function updateKeyLabel()
     end
 end
 
-local function buildSanta()
+function XMAS.mkBoth(rx, ry, w, h, color, z)
+    local it = mkSquare(rx, ry, w, h, color, z)
+    it.both = true
+    return it
+end
+
+function XMAS.buildSanta()
+    local SPC = XMAS.santa
     UI.santa = { items = {}, frame = 0 }
     local items = UI.santa.items
     local function addRun(row, c0, c1, ch, tag)
-        local it = mkSquare(SPR_X + c0 * SPR_CELL, SPR_Y + row * SPR_CELL, (c1 - c0 + 1) * SPR_CELL, SPR_CELL, SPR_COLORS[ch], 60)
+        local it = mkSquare(SPC.x + c0 * SPC.cell, SPC.y + row * SPC.cell, (c1 - c0 + 1) * SPC.cell, SPC.cell, SPC.colors[ch], 60)
         it.both = true
         it.sprTag = tag
         it._sprRy = it.ry
         if tag ~= "base" then it.d.ZIndex = 61 end
         items[#items + 1] = it
     end
-    for r = 1, #SANTA_BASE do
-        local line = SANTA_BASE[r]
+    local function addGrid(grid, tag)
+        for r = 1, #grid do
+            local line = grid[r]
+            local c = 1
+            while c <= #line do
+                local ch = string.sub(line, c, c)
+                if ch == "." then
+                    c = c + 1
+                else
+                    local c2 = c
+                    while c2 + 1 <= #line and string.sub(line, c2 + 1, c2 + 1) == ch do c2 = c2 + 1 end
+                    addRun(r - 1, c - 1, c2 - 1, ch, tag)
+                    c = c2 + 1
+                end
+            end
+        end
+    end
+    addGrid(SPC.base, "base")
+    for i = 1, #SPC.wave do addRun(SPC.wave[i][1], SPC.wave[i][2], SPC.wave[i][3], SPC.wave[i][4], "wave") end
+    for i = 1, #SPC.wink do addRun(SPC.wink[i][1], SPC.wink[i][2], SPC.wink[i][3], SPC.wink[i][4], "wink") end
+end
+
+function XMAS.buildWreath()
+    local W = XMAS.wreath
+    for r = 1, #W.grid do
+        local line = W.grid[r]
         local c = 1
         while c <= #line do
             local ch = string.sub(line, c, c)
@@ -3370,19 +3480,55 @@ local function buildSanta()
             else
                 local c2 = c
                 while c2 + 1 <= #line and string.sub(line, c2 + 1, c2 + 1) == ch do c2 = c2 + 1 end
-                addRun(r - 1, c - 1, c2 - 1, ch, "base")
+                XMAS.mkBoth(W.x + (c - 1) * W.cell, W.y + (r - 1) * W.cell, (c2 - c + 1) * W.cell, W.cell, W.colors[ch], 54)
                 c = c2 + 1
             end
         end
     end
-    for i = 1, #SPR_WAVE do addRun(SPR_WAVE[i][1], SPR_WAVE[i][2], SPR_WAVE[i][3], SPR_WAVE[i][4], "wave") end
-    for i = 1, #SPR_WINK do addRun(SPR_WINK[i][1], SPR_WINK[i][2], SPR_WINK[i][3], SPR_WINK[i][4], "wink") end
 end
 
-local function applySantaFrame(idx)
+function XMAS.buildTheme()
+    -- Candy-cane ribbon across the top edge, with a thin gold line under it.
+    local segs = 20
+    local sw = WIN_W / segs
+    for i = 0, segs - 1 do
+        XMAS.mkBoth(i * sw, 0, sw, 4, i % 2 == 0 and XMAS.red or XMAS.cream, 62)
+    end
+    XMAS.mkBoth(0, 4, WIN_W, 1, XMAS.gold, 62)
+
+    -- String of bulbs under the ribbon; they twinkle in step with Santa's frames.
+    UI.bulbs = {}
+    for i = 1, 12 do
+        local c = XMAS.bulbs[(i - 1) % #XMAS.bulbs + 1]
+        local it = XMAS.mkBoth(28 + (i - 1) * 60, 5, 5, 5, c[1], 63)
+        it.bulb = { on = c[1], off = c[2], idx = i }
+        UI.bulbs[#UI.bulbs + 1] = it
+    end
+
+    -- Sparse snow specks on the sidebar (behind buttons and text).
+    for i = 1, #XMAS.snow do
+        local s = XMAS.snow[i]
+        XMAS.mkBoth(s[1], s[2], s[3], s[3], i % 2 == 0 and XMAS.ice or XMAS.cream, 52)
+    end
+
+    XMAS.buildWreath()
+end
+
+function XMAS.applyBulbs(frameIdx)
+    if not UI.bulbs then return end
+    local phase = frameIdx % 2
+    for i = 1, #UI.bulbs do
+        local it = UI.bulbs[i]
+        local b = it.bulb
+        local lit = ((b.idx + phase) % 2) == 0
+        setColor(it, lit and b.on or b.off)
+    end
+end
+
+function XMAS.applyFrame(idx)
     local s = UI.santa
     if not s then return end
-    local f = SPR_FRAMES[idx]
+    local f = XMAS.santa.frames[idx]
     if not f then return end
     s.frame = idx
     for i = 1, #s.items do
@@ -3396,6 +3542,7 @@ local function applySantaFrame(idx)
             it.placed = false
         end
     end
+    XMAS.applyBulbs(idx)
 end
 
 local function setRight(it, right, s)
@@ -3455,7 +3602,9 @@ local function makeBox(x, w)
 end
 
 local function applyResize()
-    UI.rowsVis = math.clamp(UI.rowsVis or CFG.rows, 8, MAXROWS)
+    -- The sidebar now carries a key button, greeting and wreath down to y~414,
+    -- so the window cannot shrink below the default row count without clipping them.
+    UI.rowsVis = math.clamp(UI.rowsVis or CFG.rows, CFG.rows, MAXROWS)
     local boxH = 22 + UI.rowsVis * ROW_H + 4
     local by = BOX_Y + boxH + 10
     local baseBy = UI.by0 or by
@@ -3831,8 +3980,9 @@ local function buildUI()
     if saved then
         UI.sortApplied = saved.sortApplied == true
     end
-    buildSanta()
-    applySantaFrame(1)
+    XMAS.buildTheme()
+    XMAS.buildSanta()
+    XMAS.applyFrame(1)
     if SP then buildSpoofUI() end
     applyResize()
     S.uiDirty = true
@@ -4612,8 +4762,8 @@ local function uiLoop()
                 refreshUI()
             end
             if UI.santa then
-                local sprIdx = math.floor(os.clock() / SPR_PERIOD) % #SPR_FRAMES + 1
-                if UI.santa.frame ~= sprIdx then applySantaFrame(sprIdx) end
+                local sprIdx = math.floor(os.clock() / XMAS.santa.period) % #XMAS.santa.frames + 1
+                if UI.santa.frame ~= sprIdx then XMAS.applyFrame(sprIdx) end
             end
             placeUI()
     end
