@@ -95,6 +95,7 @@ S.cos = {
     desired = { charm = {}, finisher = {} },
     applied = { charm = {}, finisher = {} },
     lists = { charm = {}, finisher = {} },
+    equipped = { charm = {}, finisher = {} },
     cache = {},
     retry = {},
 }
@@ -619,16 +620,28 @@ local function sigNow()
     return nil
 end
 
+-- Matcha hands out a fresh wrapper every time an instance is read, so comparing two
+-- wrappers with == is unreliable (it reported the character as "changed" on every tick and
+-- aborted the whole skin loop). Compare the underlying Address when both sides have one.
+local function sameInst(a, b)
+    if a == nil or b == nil then return a == b end
+    if a == b then return true end
+    local oka, aa = pcall(function() return a.Address end)
+    local okb, ba = pcall(function() return b.Address end)
+    if oka and okb and type(aa) == "number" and type(ba) == "number" then return aa == ba end
+    return false
+end
+
 local function characterChanged()
     local ch = S.tickChar
     if not ch then return false end
     local lp = Players.LocalPlayer
     local now = lp and lp.Character
-    if now ~= ch then return true end
+    if not sameInst(now, ch) then return true end
     if not ch.Parent then return true end
     local hrp, hum = S.tickHrp, S.tickHum
     if not hrp or not hum then return false end
-    if hrp.Parent ~= ch or hum.Parent ~= ch then return true end
+    if not sameInst(hrp.Parent, ch) or not sameInst(hum.Parent, ch) then return true end
     if (hum.Health or 0) <= 0 then return true end
     return false
 end
@@ -653,20 +666,16 @@ checkWorld = function(deep)
     end
 end
 
--- Yield inside tick. Matcha's task.wait can leave a thread suspended forever (found stuck with
--- debug.traceback), which froze the whole skin loop mid-scan: inTick stayed true, weapons 0.
--- The tick thread now parks itself with coroutine.yield and a RunService.Heartbeat callback
--- resumes it, so waiting never depends on Matcha's sleep scheduler.
+-- Yield inside tick. This used to park the tick thread with coroutine.yield and resume it
+-- from a RunService.Heartbeat callback, because a stuck task.wait had been seen once. That
+-- hand-rolled suspend/resume kept a coroutine parked across a server change and wedged the
+-- Lua VM on teleport (manual restart then took Matcha down with it). The tick loop is now an
+-- ordinary task.spawn thread sleeping on task.wait like the rest of the script; on teleport
+-- Matcha tears the VM down normally. tickThread/tickResume stay as dead locals because the
+-- UI stop() closure still clears them.
 local tickThread = nil
 local tickResume = { active = false, at = 0 }
 local function tickYield(seconds)
-    if tickThread ~= nil and coroutine.running() == tickThread then
-        tickResume.active = true
-        tickResume.at = os.clock() + (seconds or 0)
-        coroutine.yield()
-        tickResume.active = false
-        return
-    end
     if seconds then task.wait(seconds) else task.wait() end
 end
 
@@ -978,6 +987,49 @@ local function swapNames(a, b)
     return true
 end
 
+-- Finisher templates are fixed game data. A name swap is only valid when the module sitting
+-- under the "from" name actually carries the "to" finisher's template children. These
+-- markers let apply/adopt verify orientation by content instead of trusting names or stale
+-- pointers, so a reload can never land the same swap twice (which puts the originals back).
+local FINISHER_MARKERS = {
+    ["Rising Star"] = { "Model", { "SurfaceGui" } },
+    ["Goofy Brawl"] = { "Props", { "Desk Lamp" } },
+    ["Broom Ride"] = { "Model", { "Broomm" } },
+    ["Bad Mood"] = { "Model", { "Cloud", "Thunder" } },
+    ["Batsplosion"] = { "Particles", { "bats1" } },
+    ["Bubble Ball"] = { "Model", { "Hitbox", "Extra" } },
+    ["Roadrunner"] = { "Hole", {} },
+    ["Low Gravity"] = { "Guide", {} },
+    ["Frozen"] = { "Particles", { "shard1" } },
+    ["Poof"] = { "Particles", { "MainHeart1" } },
+    ["Lost Soul"] = { "Particles", { "ghost1" } },
+    ["Freeze"] = { "Particles", { "shard1" } },
+}
+
+local function finisherIs(mod, name)
+    local m = FINISHER_MARKERS[name]
+    if not m or not mod then return false end
+    local ok, hit = pcall(function()
+        local ch = mod:FindFirstChild(m[1])
+        if not ch then return false end
+        if #m[2] == 0 then return true end
+        local want = {}
+        for i = 1, #m[2] do want[m[2][i]] = true end
+        local left = #m[2]
+        local desc = ch:GetDescendants()
+        for i = 1, #desc do
+            local n = desc[i].Name
+            if want[n] then
+                want[n] = nil
+                left = left - 1
+                if left == 0 then return true end
+            end
+        end
+        return false
+    end)
+    return ok and hit == true
+end
+
 local function swapKids(a, b)
     if not okp(a) or not okp(b) or a == b then return nil end
     local cs = O.children
@@ -1178,16 +1230,6 @@ local function writeJournal()
             lines[#lines + 1] = string.format("N %x %x %x %x", n.a, n.b, n.pa, n.pb)
         end
     end
-    for _, set in pairs(S.cos.applied) do
-        for _, rec in pairs(set) do
-            if rec.ka then
-                lines[#lines + 1] = string.format("K %x %x %x %x %x %x", rec.a, rec.b, rec.ka, rec.kb, rec.ea, rec.eb)
-            end
-            if rec.na then
-                lines[#lines + 1] = string.format("N %x %x %x %x", rec.ma, rec.mb, rec.na, rec.nb)
-            end
-        end
-    end
     if #lines == 0 then
         if isfile(journalPath()) then pcall(delfile, journalPath()) end
         return
@@ -1244,12 +1286,6 @@ local function undoJournal()
                     log("earlier session swap could not be put back (%x / %x)", a, b)
                 end
             end
-        elseif kind == "N" and #p == 4 then
-            if okp(p[1]) and okp(p[2]) and rp(p[1] + O.name) == p[4] and rp(p[2] + O.name) == p[3] then
-                if swapNames(p[1], p[2]) then undone += 1 end
-            end
-        elseif kind == "K" and #p == 6 then
-            if undoKids(p[1], p[2], p[3], p[4], p[5], p[6]) then undone += 1 end
         end
     end
     for k, v in pairs(keep) do O[k] = v end
@@ -1300,6 +1336,143 @@ local function loadCos()
             S.desiredChanged = true
         end
     end
+end
+
+-- Cosmetic swaps live in files the game never rebuilds, so unlike skin swaps they are not
+-- undone at startup: the record is adopted as-is when the world is the same one it was written
+-- in. That way a VM reload never lands the same name swap twice (which would cancel it out).
+local function cosStatePath()
+    return CFG.dir .. "/cosstate.txt"
+end
+
+local function writeCosState()
+    local lines = {}
+    for _, rec in pairs(S.cos.applied.finisher) do
+        if rec.from and rec.to and rec.ma and rec.mb and rec.na and rec.nb then
+            lines[#lines + 1] = string.format("F\t%s\t%s\t%x\t%x\t%x\t%x\t%x\t%x",
+                rec.from, rec.to, rec.ma, rec.mb, rec.na, rec.nb, rec.qa or 0, rec.qb or 0)
+        end
+    end
+    for _, rec in pairs(S.cos.applied.charm) do
+        if rec.from and rec.to and rec.a and rec.b and rec.ka and rec.kb then
+            lines[#lines + 1] = string.format("C\t%s\t%s\t%x\t%x\t%x\t%x\t%x\t%x\t%x\t%x\t%x\t%x\t%x\t%x",
+                rec.from, rec.to, rec.a, rec.b, rec.ka, rec.kb, rec.ea or 0, rec.eb or 0,
+                rec.ma or 0, rec.mb or 0, rec.na or 0, rec.nb or 0, rec.qma or 0, rec.qmb or 0)
+        end
+    end
+    local p = cosStatePath()
+    if #lines == 0 then
+        if isfile(p) then pcall(delfile, p) end
+        return
+    end
+    local dm = game.Address or 0
+    if not okp(dm) or dm == 0 or (S.world ~= 0 and dm ~= S.world) then return end
+    local head = string.format("%s\nA %x\n", tostring(game.JobId), dm)
+    pcall(writefile, p, head .. table.concat(lines, "\n") .. "\n")
+end
+
+local function loadCosState()
+    S.cos.applied = { charm = {}, finisher = {} }
+    local p = cosStatePath()
+    if not isfile(p) then return end
+    local ok, text = pcall(readfile, p)
+    if not ok or type(text) ~= "string" then pcall(delfile, p) return end
+    local lines = {}
+    for line in string.gmatch(text, "[^\r\n]+") do lines[#lines + 1] = line end
+    local dm = game.Address or 0
+    if #lines < 2 or lines[1] ~= tostring(game.JobId)
+        or tonumber(string.match(lines[2], "^A%s+(%x+)") or "", 16) ~= dm or dm == 0 then
+        pcall(delfile, p)
+        return
+    end
+    local adopted = 0
+    for i = 3, #lines do
+        local kind = string.sub(lines[i], 1, 1)
+        local f = {}
+        for part in string.gmatch(string.sub(lines[i], 3), "[^\t]+") do f[#f + 1] = part end
+        if kind == "F" and #f == 8 then
+            local from, to = f[1], f[2]
+            local ma, mb = tonumber(f[3], 16) or 0, tonumber(f[4], 16) or 0
+            local na, nb = tonumber(f[5], 16) or 0, tonumber(f[6], 16) or 0
+            local qa, qb = tonumber(f[7], 16) or 0, tonumber(f[8], 16) or 0
+            local live = false
+            if FINISHER_MARKERS[from] and FINISHER_MARKERS[to] and from ~= to then
+                -- Re-derive both slots from the live folder and repair by identity. Leaves the
+                -- target module bearing the from-name and the original module bearing the
+                -- to-name, exactly once, no matter what a stale record or prior reload did.
+                local okF, folder = pcall(function()
+                    return game:GetService("ReplicatedStorage").Modules.Finishers
+                end)
+                local a = okF and folder and folder:FindFirstChild(from) or nil
+                local b = okF and folder and folder:FindFirstChild(to) or nil
+                local aa = a and a.Address or 0
+                local bb = b and b.Address or 0
+                if aa ~= 0 and bb ~= 0 and aa ~= bb then
+                    if finisherIs(a, to) and finisherIs(b, from) then
+                        ma, mb = bb, aa
+                        na, nb = rp(aa + O.name), rp(bb + O.name)
+                        qa, qb = parentOf(ma), parentOf(mb)
+                        live = true
+                    elseif finisherIs(a, from) and finisherIs(b, to) then
+                        if swapNames(aa, bb) then
+                            ma, mb = aa, bb
+                            na, nb = rp(bb + O.name), rp(aa + O.name)
+                            qa, qb = parentOf(ma), parentOf(mb)
+                            live = true
+                        end
+                    end
+                end
+            elseif okp(ma) and okp(mb) and okp(na) and okp(nb) and parentOf(ma) == qa and parentOf(mb) == qb then
+                local pa, pb = rp(ma + O.name), rp(mb + O.name)
+                if pa == nb and pb == na then
+                    live = true
+                elseif pa == na and pb == nb then
+                    live = swapNames(ma, mb)
+                end
+            end
+            if live and from ~= to then
+                S.cos.applied.finisher[from] = { from = from, to = to, ma = ma, mb = mb, na = na, nb = nb, qa = qa, qb = qb }
+                adopted += 1
+            end
+        elseif kind == "C" and #f == 14 then
+            local from, to = f[1], f[2]
+            local a, b = tonumber(f[3], 16) or 0, tonumber(f[4], 16) or 0
+            local ka, kb = tonumber(f[5], 16) or 0, tonumber(f[6], 16) or 0
+            local ea, eb = tonumber(f[7], 16) or 0, tonumber(f[8], 16) or 0
+            local ma, mb = tonumber(f[9], 16) or 0, tonumber(f[10], 16) or 0
+            local na, nb = tonumber(f[11], 16) or 0, tonumber(f[12], 16) or 0
+            local live = false
+            if okp(a) and okp(b) and okp(ka) and okp(kb) and okp(ea) and okp(eb)
+                and parentOf(a) ~= b and parentOf(a) ~= 0 and parentOf(b) ~= 0 then
+                local ca, cb = rp(a + O.children), rp(b + O.children)
+                if ca == kb and cb == ka then
+                    live = true
+                elseif ca == ka and cb == kb then
+                    live = swapKids(a, b) ~= nil
+                end
+            end
+            if live then
+                local rec = { from = from, to = to, a = a, b = b, ka = ka, kb = kb, ea = ea, eb = eb, qa = parentOf(a), qb = parentOf(b) }
+                if ma ~= 0 and mb ~= 0 and na ~= 0 and nb ~= 0 and okp(ma) and okp(mb) and okp(na) and okp(nb) then
+                    local pa, pb = rp(ma + O.name), rp(mb + O.name)
+                    if pa == nb and pb == na then
+                        rec.ma, rec.mb, rec.na, rec.nb = ma, mb, na, nb
+                        rec.qma, rec.qmb = parentOf(ma), parentOf(mb)
+                    elseif pa == na and pb == nb and swapNames(ma, mb) then
+                        rec.ma, rec.mb, rec.na, rec.nb = ma, mb, na, nb
+                        rec.qma, rec.qmb = parentOf(ma), parentOf(mb)
+                    end
+                end
+                if from ~= to then
+                    S.cos.applied.charm[from] = rec
+                    adopted += 1
+                end
+            end
+        end
+    end
+    if adopted > 0 then log("kept %d cosmetic swap(s) from before the reload", adopted) end
+    -- Drop records whose objects are gone and persist the repaired orientation.
+    writeCosState()
 end
 
 function Core.scan()
@@ -1702,6 +1875,7 @@ function Core.restoreAll()
         S.cos.retry = {}
         S.cos.cache = {}
         if isfile(journalPath()) then pcall(delfile, journalPath()) end
+        if isfile(cosStatePath()) then pcall(delfile, cosStatePath()) end
         log("world changed: old swaps dropped (cannot be undone here)")
         return
     end
@@ -2069,10 +2243,9 @@ end
 function Core.reset(why)
     -- Called when the asset root stopped validating mid-session: the game rebuilt or
     -- replaced its ViewModels. Those objects may already be freed, so restoring them
-    -- by address can corrupt the heap. Forget the old swaps and never write to them.
-    S.cos.applied = { charm = {}, finisher = {} }
-    S.cos.cache = {}
-    S.cos.retry = {}
+    -- by address can corrupt the heap. Forget the old skin swaps and never write to them.
+    -- Charm/finisher swaps live in ReplicatedStorage / PlayerScripts, not in the ViewModels
+    -- root, so they survive this reset: Cos.inPlace still guards their undo writes.
     S.applied = {}
     S.lastSwap = {}
     S.partialRestore = {}
@@ -2092,9 +2265,11 @@ function Core.reset(why)
     S.loadedOk = false
     nameCache = {}
     strCache = {}
-    if isfile(journalPath()) then pcall(delfile, journalPath()) end
+    -- Keep the journal entries for the cosmetic swaps that are still live; the skin
+    -- swaps were just forgotten, so rewrite the file instead of deleting it.
+    writeJournal()
     S.uiDirty = true
-    log("asset root reset (%s) - old swaps dropped", why)
+    log("asset root reset (%s) - old skin swaps dropped, cosmetic swaps kept", why)
 end
 
 function Cos.folders(kind)
@@ -2135,14 +2310,30 @@ function Cos.inPlace(rec)
     if rec.qmb and rec.mb ~= 0 and parentOf(rec.mb) ~= rec.qmb then return false end
     if rec.ka and (rp(rec.a + O.children) ~= rec.kb or rp(rec.b + O.children) ~= rec.ka) then return false end
     if rec.na and (rp(rec.ma + O.name) ~= rec.nb or rp(rec.mb + O.name) ~= rec.na) then return false end
+    -- A name swap performed twice lands on the original names again: the pointer check above
+    -- is symmetric and cannot tell the two states apart, so compare the live text too.
+    if rec.na and rec.from and rec.to and (nameFresh(rec.ma) ~= rec.to or nameFresh(rec.mb) ~= rec.from) then return false end
     return true
 end
 
 function Cos.undo(kind, from)
     local rec = S.cos.applied[kind][from]
     if not rec then return end
-    if worldGone() or not stillValid(S.root) or not Cos.inPlace(rec) then
+    if worldGone() or not stillValid(S.root) then
         S.cos.applied[kind][from] = nil
+        writeCosState()
+        return
+    end
+    if not Cos.inPlace(rec) then
+        -- Salvage an inverted name swap (applied twice) when the modules are still under
+        -- their recorded parents: swap them once more so the original names come back.
+        if rec.na and rec.from and rec.to and rec.qma and rec.qmb
+            and parentOf(rec.ma) == rec.qma and parentOf(rec.mb) == rec.qmb
+            and nameFresh(rec.ma) == rec.from and nameFresh(rec.mb) == rec.to then
+            swapNames(rec.ma, rec.mb)
+        end
+        S.cos.applied[kind][from] = nil
+        writeCosState()
         return
     end
     if rec.ka then undoKids(rec.a, rec.b, rec.ka, rec.kb, rec.ea, rec.eb) end
@@ -2150,6 +2341,7 @@ function Cos.undo(kind, from)
         swapNames(rec.ma, rec.mb)
     end
     S.cos.applied[kind][from] = nil
+    writeCosState()
 end
 
 function Cos.undoAll()
@@ -2172,35 +2364,569 @@ function Cos.apply(kind, from, to)
     if folder == 0 then return false, "the " .. kind .. " folder is not loaded yet" end
     local a, b = findChild(folder, from), findChild(folder, to)
     if a == 0 or b == 0 then return false, (a == 0 and from or to) .. " is not loaded yet" end
-    local rec = { to = to }
+    local rec = { from = from, to = to }
     if kind == "finisher" then
-        local na, nb = rp(a + O.name), rp(b + O.name)
-        if not swapNames(a, b) then return false, "the client refused the swap" end
-        rec.ma, rec.mb, rec.na, rec.nb = a, b, na, nb
-        rec.qa, rec.qb = parentOf(a), parentOf(b)
+        if FINISHER_MARKERS[from] and FINISHER_MARKERS[to] and from ~= to then
+            -- Content decides orientation: the module under the from-name must be the target.
+            local okG, folderInst = pcall(function()
+                return game:GetService("ReplicatedStorage").Modules.Finishers
+            end)
+            local instA = okG and folderInst and folderInst:FindFirstChild(from) or nil
+            local instB = okG and folderInst and folderInst:FindFirstChild(to) or nil
+            if not instA or not instB or instA.Address ~= a or instB.Address ~= b then
+                return false, "finisher modules are not addressable yet"
+            end
+            if finisherIs(instA, to) and finisherIs(instB, from) then
+                rec.ma, rec.mb = b, a
+                rec.na, rec.nb = rp(a + O.name), rp(b + O.name)
+            elseif finisherIs(instA, from) and finisherIs(instB, to) then
+                local na, nb = rp(a + O.name), rp(b + O.name)
+                if not swapNames(a, b) then return false, "the client refused the swap" end
+                rec.ma, rec.mb, rec.na, rec.nb = a, b, na, nb
+            else
+                return false, "unexpected finisher modules (" .. from .. " / " .. to .. ")"
+            end
+        else
+            local la, lb = nameFresh(a), nameFresh(b)
+            if la == from and lb == to then
+                local na, nb = rp(a + O.name), rp(b + O.name)
+                if not swapNames(a, b) then return false, "the client refused the swap" end
+                rec.ma, rec.mb, rec.na, rec.nb = a, b, na, nb
+            elseif la == to and lb == from then
+                rec.ma, rec.mb = a, b
+                rec.na, rec.nb = rp(b + O.name), rp(a + O.name)
+            else
+                return false, "unexpected module names (" .. tostring(la) .. " / " .. tostring(lb) .. ")"
+            end
+        end
+        rec.qa, rec.qb = parentOf(rec.ma), parentOf(rec.mb)
     else
+        local preSwapped = false
         if mods ~= 0 then
             local ma, mb = findChild(mods, from), findChild(mods, to)
             if ma ~= 0 and mb ~= 0 then
-                local na, nb = rp(ma + O.name), rp(mb + O.name)
-                if swapNames(ma, mb) then
-                    rec.ma, rec.mb, rec.na, rec.nb = ma, mb, na, nb
+                local la, lb = nameFresh(ma), nameFresh(mb)
+                if la == from and lb == to then
+                    local na, nb = rp(ma + O.name), rp(mb + O.name)
+                    if swapNames(ma, mb) then
+                        rec.ma, rec.mb, rec.na, rec.nb = ma, mb, na, nb
+                        rec.qma, rec.qmb = parentOf(ma), parentOf(mb)
+                    end
+                elseif la == to and lb == from then
+                    preSwapped = true
+                    rec.ma, rec.mb = ma, mb
+                    rec.na, rec.nb = rp(mb + O.name), rp(ma + O.name)
                     rec.qma, rec.qmb = parentOf(ma), parentOf(mb)
                 end
             end
         end
-        local k = swapKids(a, b)
+        local k
+        if preSwapped then
+            local cs = O.children
+            local a0, a1 = rp(a + cs), rp(a + cs + 8)
+            local b0, b1 = rp(b + cs), rp(b + cs + 8)
+            -- a already carries b's original kids and b carries a's; record it that way.
+            if okp(a0) and okp(b0) and ptrOrZero(a1) and ptrOrZero(b1) then
+                k = { a = a, b = b, ka = b0, kb = a0, ea = b1, eb = a1 }
+            end
+        else
+            k = swapKids(a, b)
+        end
         if not k then
-            if rec.na then swapNames(rec.ma, rec.mb) end
+            if rec.na and not preSwapped then swapNames(rec.ma, rec.mb) end
             return false, "the client refused the swap"
         end
         rec.a, rec.b, rec.ka, rec.kb, rec.ea, rec.eb = k.a, k.b, k.ka, k.kb, k.ea, k.eb
         rec.qa, rec.qb = parentOf(a), parentOf(b)
     end
     S.cos.applied[kind][from] = rec
+    writeCosState()
     return true
 end
 
+-- A name swap only redirects the client's PlayClient. The equipped finisher's PlayServer
+-- still runs on the server and its props, physics and sounds reach this client. What has to
+-- be reconciled is small and fixed by the game data:
+--   * Broom Ride (server) spawns its broom rig in workspace and sends two CreateSound
+--     remotes; Bad Mood (client) is the chosen finisher, so the rig goes to ReplicatedStorage
+--     and the two server sounds are clipped by arrival window.
+--   * Bubble Ball (server) is the only Bubble Ball visual - its PlayClient is a single
+--     sound. Its bubble template is moved into workspace and flown around the victim.
+--   * Low Gravity (server) spawns its Guide part; the Guide template is flown with the
+--     server's own knockback arc.
+-- Everything else on the list is PlayClient-only on both sides and already plays clean.
+-- Nothing here touches the Camera, never writes nil parents, and holds no instance between
+-- ticks except the templates it currently owns; after a world change every reference is
+-- dropped without a single write.
+local WATCH_SYNTH = {
+    ["Batsplosion"] = { to = "Bubble Ball", tmpl = "Model", mode = "bubble", dur = 3.4 },
+    ["Roadrunner"] = { to = "Low Gravity", tmpl = "Guide", mode = "guide", dur = 3.6 },
+}
+local WATCH_HIDE = {
+    -- The broom rig is a Model with these direct children. Direct-child lookups only:
+    -- walking descendants of every workspace Model each tick is what hung the client when
+    -- the arena map streamed in.
+    ["Broom Ride"] = { to = "Bad Mood", tmpl = "Model", marker = "Broomm", also = "HumanoidRootPart" },
+}
+local WATCH_SOUND = {
+    -- Bad Mood's own opening sound is created locally the instant the finisher fires; the
+    -- broom's server sound needs the animation setup first, so inside the opening window the
+    -- first new sound is kept and any further one is the server remnant. The second broom
+    -- sound lands around 2.2s, after the first thunder (1.875s, already seen and spared).
+    ["Broom Ride"] = { to = "Bad Mood", early = 0.8, lateFrom = 2.05, lateTo = 2.75 },
+}
+local WATCH_TICK = 0.1
+local WATCH_GRAVITY = 196.2
+
+local CosWatch = {
+    world = 0, key = "", active = false, lastErr = nil,
+    synths = {}, hides = {}, sounds = {},
+    hp = {}, windows = {}, spawns = {},
+    hid = 0, killed = 0,
+}
+
+local function watchKey()
+    local parts = {}
+    for from, rec in pairs(S.cos.applied.finisher) do
+        parts[#parts + 1] = from .. "\t" .. tostring(rec.to)
+    end
+    table.sort(parts)
+    return table.concat(parts, "\n")
+end
+
+local function watchFolder()
+    local ok, rs = pcall(function() return game:GetService("ReplicatedStorage") end)
+    if not ok or not rs then return nil end
+    local mods = rs:FindFirstChild("Modules")
+    return mods and mods:FindFirstChild("Finishers")
+end
+
+local function directMatch(h, inst)
+    if inst.Name ~= h.tmpl then return false end
+    if inst.ClassName ~= "Model" then return false end
+    if not inst:FindFirstChild(h.marker) then return false end
+    if h.also and not inst:FindFirstChild(h.also) then return false end
+    return true
+end
+
+local function buildWatch()
+    local synths, hides, sounds = {}, {}, {}
+    local folder = watchFolder()
+    if not folder then return synths, hides, sounds end
+    for from, rec in pairs(S.cos.applied.finisher or {}) do
+        local to = rec.to
+        if to and from ~= to then
+            local modFrom = folder:FindFirstChild(from)
+            local modTo = folder:FindFirstChild(to)
+            -- Only act on a swap that is verifiably live: the module bearing the from-name
+            -- carries the target template, the module bearing the to-name the original one.
+            if modFrom and modTo and finisherIs(modFrom, to) and finisherIs(modTo, from) then
+                local sc = WATCH_SYNTH[from]
+                if sc and sc.to == to then
+                    local tmpl = modFrom:FindFirstChild(sc.tmpl)
+                    if tmpl then
+                        synths[#synths + 1] = {
+                            from = from, to = to, mod = modFrom, tmpl = tmpl,
+                            mode = sc.mode, dur = sc.dur,
+                        }
+                    end
+                end
+                local hc = WATCH_HIDE[from]
+                if hc and hc.to == to then
+                    local tmpl = modTo:FindFirstChild(hc.tmpl)
+                    if tmpl then
+                        hides[#hides + 1] = {
+                            from = from, to = to, tmpl = hc.tmpl,
+                            marker = hc.marker, also = hc.also, logged = false,
+                        }
+                    end
+                end
+                local oc = WATCH_SOUND[from]
+                if oc and oc.to == to then
+                    sounds[from] = oc
+                end
+            end
+        end
+    end
+    return synths, hides, sounds
+end
+
+local function isBasePart(d)
+    local ok, sz = pcall(function() return d.Size end)
+    return ok and sz ~= nil
+end
+
+local function restoreSpawn(sp)
+    if not sp or sp.done then return end
+    sp.done = true
+    if (game.Address or 0) ~= CosWatch.world or gameLoading() then return end
+    pcall(function()
+        for i = 1, #sp.parts do
+            local p = sp.parts[i]
+            p[1].CFrame = p[2]
+        end
+        sp.tmpl.Parent = sp.mod
+    end)
+end
+
+local function randUnit()
+    for _ = 1, 8 do
+        local rx, ry, rz = math.random() * 2 - 1, math.random() * 2 - 1, math.random() * 2 - 1
+        local m = math.sqrt(rx * rx + ry * ry + rz * rz)
+        if m >= 0.2 then return rx / m, ry / m, rz / m end
+    end
+    return 0.6, 0.6, 0.5
+end
+
+local function startSpawn(target, pos, now, uid)
+    for i = 1, #CosWatch.spawns do
+        local sp = CosWatch.spawns[i]
+        if not sp.done and sp.tmpl.Address == target.tmpl.Address then return nil end
+    end
+    local tmpl = target.tmpl
+    local okS, szS = pcall(function() return tmpl.Size end)
+    local isPart = okS and szS ~= nil
+    local pivotPos = pos
+    if not isPart then
+        local okP, cfP = pcall(function() return tmpl:GetPivot() end)
+        if okP and cfP and cfP.Position then pivotPos = cfP.Position end
+    else
+        pivotPos = tmpl.Position
+    end
+    local sp = {
+        tmpl = tmpl, mod = target.mod, from = target.from, to = target.to,
+        mode = target.mode, t0 = now, untilT = now + target.dur, uid = uid,
+        parts = {}, lastPos = pos, start = pos, launched = false, launchAt = 0,
+        floorY = pos.Y - 2.5, vel = nil, spin = nil, done = false,
+    }
+    local ok, err = pcall(function()
+        local list = {}
+        if isPart then list[#list + 1] = tmpl end
+        local desc = tmpl:GetDescendants()
+        for i = 1, #desc do
+            local d = desc[i]
+            if isBasePart(d) then list[#list + 1] = d end
+        end
+        for i = 1, #list do
+            local d = list[i]
+            local off = d.Position - pivotPos
+            sp.parts[#sp.parts + 1] = { d, d.CFrame, off }
+        end
+        tmpl.Parent = workspace
+        local cf0 = CFrame.new(pos.X, pos.Y, pos.Z)
+        local hold = Vector3.new(0, 0.5 * WATCH_GRAVITY * WATCH_TICK, 0)
+        for i = 1, #sp.parts do
+            local d = sp.parts[i][1]
+            pcall(function()
+                d.CanCollide = false
+                d.CFrame = cf0
+                d.Velocity = hold
+            end)
+        end
+    end)
+    if not ok or #sp.parts == 0 then
+        sp.done = false
+        restoreSpawn(sp)
+        log("watch: could not place the %s visual: %s", tostring(sp.to), tostring(err))
+        return nil
+    end
+    if sp.mode == "bubble" then
+        local rx, ry, rz = randUnit()
+        if ry < 0.15 then ry = 0.15 + math.random() * 0.45 end
+        local m = math.sqrt(rx * rx + ry * ry + rz * rz)
+        rx, ry, rz = rx / m, ry / m, rz / m
+        local speed = 24 + 8 * math.random()
+        sp.vel = Vector3.new(rx * speed, ry * speed, rz * speed)
+        sp.spin = Vector3.new(0.6 + math.random() * 0.6, 1.2 + math.random() * 1.0, 0.3 + math.random() * 0.5)
+    else
+        local rx, ry, rz = randUnit()
+        local m = math.sqrt(rx * rx + rz * rz)
+        if m < 0.05 then rx, rz, m = 1, 0, 1 end
+        sp.vel = Vector3.new(rx / m * 10, 15, rz / m * 10)
+        sp.spin = Vector3.new(0, 2.0, 0)
+    end
+    log("watch: %s visual out for %s", tostring(sp.to), tostring(sp.from))
+    return sp
+end
+
+local function updateSpawn(sp, now, victimPos)
+    local t = now - sp.t0
+    local cx, cy, cz, ax, ay, az, vx, vy, vz
+    local gravComp = 0.5 * WATCH_GRAVITY * WATCH_TICK
+    if sp.mode == "bubble" then
+        local launchT = 1.05
+        if t < launchT then
+            local pos = victimPos or sp.lastPos
+            sp.lastPos = pos
+            sp.start = pos
+            sp.floorY = pos.Y - 2.5
+            cx, cy, cz = pos.X, pos.Y, pos.Z
+            ax, ay, az = 0, t * 2.2, 0
+            vx, vy, vz = 0, 0, 0
+        else
+            if not sp.launched then
+                sp.launched = true
+                sp.launchAt = now
+                sp.start = sp.lastPos
+            end
+            local dt = now - sp.launchAt
+            local v = sp.vel
+            cx = sp.start.X + v.X * dt
+            cz = sp.start.Z + v.Z * dt
+            cy = sp.start.Y + v.Y * dt - 0.5 * WATCH_GRAVITY * dt * dt
+            vx, vy, vz = v.X, v.Y - WATCH_GRAVITY * dt, v.Z
+            if cy < sp.floorY then
+                cy = sp.floorY
+                vx, vy, vz = 0, 0, 0
+            end
+            ax, ay, az = dt * sp.spin.X, dt * sp.spin.Y, dt * sp.spin.Z
+        end
+    else
+        local v = sp.vel
+        local aY = -0.125 * WATCH_GRAVITY
+        cx = sp.start.X + v.X * t
+        cz = sp.start.Z + v.Z * t
+        cy = sp.start.Y + v.Y * t + 0.5 * aY * t * t
+        vx, vy, vz = v.X, v.Y + aY * t, v.Z
+        if cy < sp.floorY then
+            cy = sp.floorY
+            vx, vy, vz = 0, 0, 0
+        end
+        ax, ay, az = 0, t * sp.spin.Y, 0
+    end
+    local cf = CFrame.new(cx, cy, cz) * CFrame.Angles(ax, ay, az)
+    -- Between CFrame writes the engine would pull the part down at full gravity; a velocity
+    -- of half g*dt upward cancels that exactly for one tick so the path stays on the arc.
+    local vel = Vector3.new(vx, vy + gravComp, vz)
+    for i = 1, #sp.parts do
+        local p = sp.parts[i]
+        local off = p[3]
+        local part = p[1]
+        pcall(function()
+            if off.X ~= 0 or off.Y ~= 0 or off.Z ~= 0 then
+                part.CFrame = cf * CFrame.new(off.X, off.Y, off.Z)
+            else
+                part.CFrame = cf
+            end
+            part.Velocity = vel
+        end)
+    end
+end
+
+function Cos.watchCleanup()
+    local list = CosWatch.spawns
+    local dm = game.Address or 0
+    if list and dm == CosWatch.world and dm ~= 0 and not gameLoading() then
+        for i = #list, 1, -1 do restoreSpawn(list[i]) end
+    end
+    CosWatch.spawns = {}
+    CosWatch.windows = {}
+    CosWatch.hp = {}
+end
+
+function Cos.watchLoop()
+    local players = game:GetService("Players")
+    while not S.gone and not S.dead do
+        local ok, err = pcall(function()
+            if S.stopReq then
+                CosWatch.active = false
+                return true
+            end
+            local dm = game.Address or 0
+            if dm == 0 or gameLoading() then
+                -- Between servers: old addresses may already be dead. Touch nothing.
+                CosWatch.active = false
+                return true
+            end
+            if dm ~= CosWatch.world then
+                CosWatch.world = dm
+                CosWatch.key = ""
+                CosWatch.synths, CosWatch.hides, CosWatch.sounds = {}, {}, {}
+                CosWatch.hp, CosWatch.windows, CosWatch.spawns = {}, {}, {}
+                CosWatch.hid, CosWatch.killed = 0, 0
+                CosWatch.active = false
+                S.watch = "idle"
+            end
+            local key = watchKey()
+            if key ~= CosWatch.key then
+                if CosWatch.world == dm then
+                    for i = #CosWatch.spawns, 1, -1 do restoreSpawn(CosWatch.spawns[i]) end
+                end
+                CosWatch.spawns, CosWatch.windows, CosWatch.hp = {}, {}, {}
+                CosWatch.hid, CosWatch.killed = 0, 0
+                CosWatch.key = key
+                if key ~= "" then
+                    CosWatch.synths, CosWatch.hides, CosWatch.sounds = buildWatch()
+                    log("watch: %d visual(s), %d prop signature(s), %d sound map(s) live",
+                        #CosWatch.synths, #CosWatch.hides, (function()
+                            local c = 0
+                            for _ in pairs(CosWatch.sounds) do c = c + 1 end
+                            return c
+                        end)())
+                else
+                    CosWatch.synths, CosWatch.hides, CosWatch.sounds = {}, {}, {}
+                end
+            end
+            local anySynth = #CosWatch.synths > 0
+            local anyHide = #CosWatch.hides > 0
+            local sndCfg = nil
+            for _, cfg in pairs(CosWatch.sounds) do
+                sndCfg = cfg
+                break
+            end
+            if not (anySynth or anyHide or sndCfg) then
+                CosWatch.active = false
+                S.watch = "idle"
+                return true
+            end
+            CosWatch.active = true
+            local now = os.clock()
+            local ws = workspace
+            local rs = game:GetService("ReplicatedStorage")
+
+            -- Players: health transitions open a window, positions feed the carrying visuals.
+            -- Only the enemy's death is ours to dress: that is the kill where our swapped
+            -- finisher fires. When we die, the enemy's real finisher is not ours to touch.
+            local lpLocal = players.LocalPlayer
+            local myUid = lpLocal and lpLocal.UserId
+            local plist = players:GetPlayers()
+            local aliveUid, posOf, rootOf = {}, {}, {}
+            for i = 1, #plist do
+                local plr = plist[i]
+                local uid = plr.UserId
+                aliveUid[uid] = true
+                local ch = plr.Character
+                local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                local root = ch and ch:FindFirstChild("HumanoidRootPart")
+                if root then
+                    posOf[uid] = root.Position
+                    rootOf[uid] = root
+                end
+                local hp = hum and hum.Health or nil
+                local prev = CosWatch.hp[uid]
+                if hp then
+                    if hp > 0 then
+                        CosWatch.hp[uid] = hp
+                    elseif prev and prev > 0 and root and uid ~= myUid then
+                        CosWatch.hp[uid] = hp
+                        if anySynth or sndCfg then
+                            for wi = #CosWatch.windows, 1, -1 do
+                                if CosWatch.windows[wi].uid == uid then table.remove(CosWatch.windows, wi) end
+                            end
+                            local w = {
+                                uid = uid, t0 = now, untilT = now + 7.0, snd = {},
+                                early = sndCfg and sndCfg.early or 0,
+                                lateFrom = sndCfg and sndCfg.lateFrom or 1e9,
+                                lateTo = sndCfg and sndCfg.lateTo or -1,
+                                from = nil,
+                            }
+                            for from, cfg in pairs(CosWatch.sounds) do w.from = from break end
+                            local rkids = root:GetChildren()
+                            for k = 1, #rkids do
+                                local kc = rkids[k]
+                                if kc.ClassName == "Sound" then w.snd[kc.Address] = true end
+                            end
+                            CosWatch.windows[#CosWatch.windows + 1] = w
+                            for ti = 1, #CosWatch.synths do
+                                local sp = startSpawn(CosWatch.synths[ti], root.Position, now, uid)
+                                if sp then CosWatch.spawns[#CosWatch.spawns + 1] = sp end
+                            end
+                        end
+                    else
+                        CosWatch.hp[uid] = hp
+                    end
+                else
+                    CosWatch.hp[uid] = nil
+                end
+            end
+            for uid in pairs(CosWatch.hp) do
+                if not aliveUid[uid] then CosWatch.hp[uid] = nil end
+            end
+
+            -- Original server props (broom rig): park the rig into ReplicatedStorage, where it
+            -- cannot render. Direct-child checks only - no descendant walks on workspace.
+            if anyHide and #CosWatch.windows > 0 then
+                local kids = ws:GetChildren()
+                for i = 1, #kids do
+                    local c = kids[i]
+                    for hi = 1, #CosWatch.hides do
+                        local h = CosWatch.hides[hi]
+                        if directMatch(h, c) then
+                            local okh, errh = pcall(function() c.Parent = rs end)
+                            if okh then
+                                CosWatch.hid = CosWatch.hid + 1
+                                if not h.logged then
+                                    h.logged = true
+                                    log("watch: parked %s server prop - %s plays alone", tostring(h.from), tostring(h.to))
+                                end
+                            elseif not h.logged then
+                                h.logged = true
+                                log("watch: could not park %s prop: %s", tostring(h.from), tostring(errh))
+                            end
+                            break
+                        end
+                    end
+                end
+            end
+
+            -- Per-window: clip server sounds by arrival band, expire.
+            for wi = #CosWatch.windows, 1, -1 do
+                local w = CosWatch.windows[wi]
+                if now > w.untilT then
+                    table.remove(CosWatch.windows, wi)
+                else
+                    local root = rootOf[w.uid]
+                    if root then
+                        local elapsed = now - w.t0
+                        local rkids = root:GetChildren()
+                        for k = 1, #rkids do
+                            local s = rkids[k]
+                            if s.ClassName == "Sound" then
+                                local a = s.Address
+                                if not w.snd[a] then
+                                    w.snd[a] = true
+                                    local kill = false
+                                    if elapsed <= w.early then
+                                        w.earlySeen = (w.earlySeen or 0) + 1
+                                        if w.earlySeen > 1 then kill = true end
+                                    elseif elapsed >= w.lateFrom and elapsed <= w.lateTo then
+                                        kill = true
+                                    end
+                                    if kill then
+                                        local okh = pcall(function() s.Parent = rs end)
+                                        if okh then
+                                            CosWatch.killed = CosWatch.killed + 1
+                                            log("watch: clipped a server sound from %s at %.2fs", tostring(w.from), elapsed)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            -- Chosen finisher's server-only visuals, carried for their duration.
+            for si = #CosWatch.spawns, 1, -1 do
+                local sp = CosWatch.spawns[si]
+                if sp.done or now >= sp.untilT then
+                    restoreSpawn(sp)
+                    table.remove(CosWatch.spawns, si)
+                else
+                    updateSpawn(sp, now, posOf[sp.uid])
+                end
+            end
+            S.watch = string.format("vis=%d hid=%d snd=%d", #CosWatch.synths, CosWatch.hid, CosWatch.killed)
+            return true
+        end)
+        if not ok and err ~= CosWatch.lastErr then
+            CosWatch.lastErr = err
+            log("watch: %s", tostring(err))
+        end
+        task.wait(ok and CosWatch.active and WATCH_TICK or 0.4)
+    end
+    pcall(Cos.watchCleanup)
+end
 function Cos.reconcile(force)
     local changed = false
     local now = os.clock()
@@ -2704,6 +3430,12 @@ end
 
 local Inv = { list = 0, searchedAt = -1000, wait = 30, suspect = false, ok = false, entries = {} }
 
+local function cosField(entry, key)
+    local sub = tfindTable(entry, key)
+    if not sub then return "" end
+    return tfindString(sub, "Name") or ""
+end
+
 local function readEntries()
     local list = Inv.list
     if not okp(list) or not L.tArr then return nil end
@@ -2719,7 +3451,11 @@ local function readEntries()
             if not okp(entry) or gctt(entry) ~= tt then return nil end
             local weapon = tfindString(entry, "Name")
             if not weapon then return nil end
-            local e = { weapon = weapon, skin = "" }
+            local e = {
+                weapon = weapon, skin = "",
+                charm = cosField(entry, "Charm"),
+                finisher = cosField(entry, "Finisher"),
+            }
             local skin = tfindTable(entry, "Skin")
             if skin then e.skin = tfindString(skin, "Name") or "" end
             out[#out + 1] = e
@@ -2803,6 +3539,8 @@ local function observeInventory(changed)
     local wset = {}
     for i = 1, #S.weapons do wset[S.weapons[i]] = true end
     local inv = {}
+    local eq = { charm = {}, finisher = {} }
+    local seen = { charm = {}, finisher = {} }
     for i = 1, #Inv.entries do
         local e = Inv.entries[i]
         if wset[e.weapon] then
@@ -2810,9 +3548,50 @@ local function observeInventory(changed)
             local cosmetic = e.skin
             if cosmetic == e.weapon then cosmetic = "" end
             setEquipped(e.weapon, cosmetic, changed, "inventory")
+            for _, kind in ipairs({ "charm", "finisher" }) do
+                local name = e[kind]
+                if name and name ~= "" and name ~= "(default)" and not seen[kind][name] then
+                    seen[kind][name] = true
+                    eq[kind][#eq[kind] + 1] = name
+                end
+            end
         end
     end
     S.invWeapons = inv
+    table.sort(eq.charm)
+    table.sort(eq.finisher)
+    -- The swap is resolved by the equipped item's name, so a desired swap whose source is
+    -- not carried by any weapon can never show up in game. Drop it once the inventory read
+    -- is known-good, so the tab never keeps a dead pick pretending to be applied.
+    local removed = false
+    for _, kind in ipairs({ "charm", "finisher" }) do
+        for from in pairs(S.cos.desired[kind]) do
+            if not seen[kind][from] then
+                S.cos.desired[kind][from] = nil
+                removed = true
+                log("%s %s is not equipped on any weapon - swap dropped", kind, from)
+            end
+        end
+    end
+    if removed then
+        saveCos()
+        S.desiredChanged = true
+        S.uiDirty = true
+    end
+    local cur = S.cos.equipped or { charm = {}, finisher = {} }
+    local same = #cur.charm == #eq.charm and #cur.finisher == #eq.finisher
+    if same then
+        for _, kind in ipairs({ "charm", "finisher" }) do
+            for j = 1, #eq[kind] do
+                if cur[kind][j] ~= eq[kind][j] then same = false break end
+            end
+        end
+    end
+    if not same then
+        S.cos.equipped = eq
+        S.uiDirty = true
+        log("equipped cosmetics: %d charm(s), %d finisher(s)", #eq.charm, #eq.finisher)
+    end
 end
 
 local function observeHeld(changed)
@@ -2861,6 +3640,7 @@ local function finalize()
     if _G.RivalsSpoof and _G.RivalsSpoof.owner == LOAD_TOKEN and _G.RivalsSpoof.stop then
         pcall(_G.RivalsSpoof.stop)
     end
+    pcall(Cos.watchCleanup)
     pcall(Core.restoreAll)
     pcall(writeJournal)
     for i = 1, #UI.items do
@@ -2907,6 +3687,7 @@ local function forgetWorld()
     S.defRetry = {}
     S.defFails = {}
     S.cos.applied = { charm = {}, finisher = {} }
+    S.cos.equipped = { charm = {}, finisher = {} }
     S.cos.retry = {}
     S.cos.cache = {}
     S.root = nil
@@ -2939,6 +3720,7 @@ local function forgetWorld()
     S.quietKey = nil
     S.quietAt = nil
     if isfile(journalPath()) then pcall(delfile, journalPath()) end
+    if isfile(cosStatePath()) then pcall(delfile, cosStatePath()) end
 end
 
 -- True once the current world (same datamodel + asset root + viewmodels root) has stayed
@@ -3163,8 +3945,9 @@ local function tick()
                 -- real apply would otherwise pay for after the hold. Both are pure reads.
                 if now - (T.pwInvAt or 0) >= 2 then
                     T.pwInvAt = now
-                    local want = S.enabled and next(S.desired) ~= nil
-                    timed("inventory read (prewarm)", readInventory, want)
+                    -- Always allowed: the inventory also tells us which charm and finisher
+                    -- each weapon carries, which is the source list of those tabs.
+                    timed("inventory read (prewarm)", readInventory, true)
                 end
                 if not S.donors then
                     timed("donor index (prewarm)", buildDonorIndex)
@@ -3185,8 +3968,7 @@ local function tick()
     local calm = settled()
     if now - T.invAt >= (calm and 1.5 or 0.5) then
         T.invAt = now
-        local want = S.enabled and next(S.desired) ~= nil
-        if timed("inventory read", readInventory, want) then observeInventory(changed) else S.invWeapons = {} end
+        if timed("inventory read", readInventory, true) then observeInventory(changed) else S.invWeapons = {} end
     end
     observeHeld(changed)
     for i = 1, #changed do
@@ -3428,8 +4210,8 @@ function X.visibleSkins(sel, kind)
 end
 
 
--- ===== rivals skinchanger UI — Purrly Saviour full look on the green format (600x443) =====
--- Green original geometry (600x443): title top-left, nav tabs across the top, flat
+-- ===== rivals skinchanger UI — Purrly Saviour full look on the green format (660x438) =====
+-- Green original geometry (660x438): title top-left, nav tabs across the top, flat
 -- category row, two list panes, one full-width pane for the other tabs, footer
 -- enabled/search/favs/restore/clear all, divider + 2-line status strip.
 -- Dressed exactly like Purrly's Saviour window: square corners everywhere, flat
@@ -3448,22 +4230,22 @@ local function __installUI()
     local TAB_SKINS, TAB_CHARMS, TAB_FINISHERS, TAB_SPOOF, TAB_RANKS, TAB_SETTINGS = 1, 2, 3, 4, 5, 6
     local CONTROLS = { "Gamepad", "Touch", "VR", "MouseKeyboard" }
 
-    local WIN_W, WIN_H = 600, 443
+    local WIN_W, WIN_H = 660, 438
     local CHAR_W, FONT_SZ = 7, 13
-    local TITLE_Y = 7               -- title text y (glyphs +9..+16)
-    local TB_X, TB_Y, TB_W, TB_H = 6, 23, 588, 22  -- Purrly outlined tab strip
-    local CAT_Y = 50                -- Purrly flat sub-tab row (text y)
-    local PANE_Y, PANE_H = 72, 286  -- fieldset panes: group name sits in the top border
-    local LEFT_X, LEFT_W = 10, 190
-    local RIGHT_X, RIGHT_W = 208, 382
-    local FULL_X, FULL_W = 10, 580
-    local ROWS_TOP, ROW_STEP, ROW_H, N_ROWS = 97, 18.4, 18, 14
-    local FOOT_Y, BTN_H = 369, 21
-    local RIGHT_EDGE = 589
-    local DIVIDER_Y = 401
-    local STATUS_Y = 410
-    local SEARCH_X, SEARCH_W, SEARCH_H = 104, 190, 21
-    local FAVS_X, FAVS_W = 300, 44
+    local TITLE_Y = 9               -- title text y (glyphs +9..+22)
+    local TB_X, TB_Y, TB_W, TB_H = 14, 27, 632, 25  -- Purrly outlined tab strip
+    local CAT_Y = 58                -- Purrly flat sub-tab row (text y)
+    local PANE_Y, PANE_H = 82, 248  -- fieldset panes: group name sits in the top border
+    local LEFT_X, LEFT_W = 14, 206
+    local RIGHT_X, RIGHT_W = 232, 414
+    local FULL_X, FULL_W = 14, 632
+    local ROWS_TOP, ROW_STEP, ROW_H, N_ROWS = 106, 18, 18, 12
+    local FOOT_Y, BTN_H = 346, 24
+    local RIGHT_EDGE = 646
+    local DIVIDER_Y = 392
+    local STATUS_Y = 400
+    local SEARCH_X, SEARCH_W, SEARCH_H = 104, 200, 24
+    local FAVS_X, FAVS_W = 312, 48
     local BOX_W = 140
     local RANK_URL = "https://getvexor.fyi/offsets.json"
     local RANK_DEFAULT_OFFSET = 837
@@ -3839,8 +4621,8 @@ local function __installUI()
     -- Network work runs in one background task and caches raw PNGs under
     -- CFG.dir/preview/; the frame only reads memory and drives one Drawing.Image.
     -- ════════════════════════════════════════════════════════════════════════
-    local PW, PH, STAGE, STAGE_IN = 200, 200, 178, 176
-    local WING_GAP = 12
+    local PW, PH, STAGE, STAGE_IN = 200, 224, 178, 176
+    local WING_GAP = 24
     local PV_DIR = CFG.dir .. "/preview/"
     local SKIN_MAP_URL = "https://martinikaws.github.io/rivals-skins/skin_icon_map.json"
     local COS_URL = "https://martinikaws.github.io/rivals-skins/assets/cosmetics.js"
@@ -4478,8 +5260,8 @@ local function __installUI()
             if old ~= PV.key and old ~= pkey then PV.icons[old] = nil end
         end
 
-        -- Wing placement: right of the window; flips left / clamps near edges.
-        local wx, wy = WIN_W + WING_GAP, PANE_Y
+        -- Wing placement: right of the window, top aligned with the list rows; flips left / clamps near edges.
+        local wx, wy = WIN_W + WING_GAP, PANE_Y + 24
         local vw, vh = R.viewW or 1920, R.viewH or 1080
         local ox, oy = R.ox or 0, R.oy or 0
         if ox + wx + PW > vw - 2 then wx = -WING_GAP - PW end
@@ -4487,7 +5269,7 @@ local function __installUI()
         local maxWy = vh - 4 - PH - oy
         if wy > maxWy then wy = maxWy end
         if oy + wy < 2 then wy = 2 - oy end
-        local sx, sy = wx + 11, wy + 11
+        local sx, sy = wx + 11, wy + 35
         local hover = R.hit(sx, sy, STAGE, STAGE)
 
         if PV.key ~= pkey then
@@ -4650,9 +5432,9 @@ local function __installUI()
         R.rect(wx, wy, PW, PH, PAL.gray60, 1, 47)
         R.rect(wx + 1, wy + 1, PW - 2, PH - 2, PAL.surface, 1, 48)
 
-        local legend = "preview"
-        R.rect(wx + 9, wy - 6, tw(legend) + 6, 14, PAL.surface, 1, 49)
-        R.text(wx + 12, wy - 6, legend, PAL.accentHi, 1, 55)
+        -- Header band mirrors the list panes: title inside the wing, hairline below it.
+        R.text(wx + 11, wy + 5, "preview", PAL.accentHi, 1, 55)
+        R.rect(wx + 1, wy + 22, PW - 2, 1, PAL.hair, 1, 51)
 
         R.rect(sx, sy, STAGE, STAGE, PAL.inset, 1, 50)
         if not ready then
@@ -4663,7 +5445,7 @@ local function __installUI()
                 msg, col = "loading preview..", PAL.t160
             end
             local mw = tw(msg)
-            R.text(sx + math.floor((STAGE - mw) / 2 + 0.5), sy + math.floor((STAGE - 13) / 2 + 0.5), msg, col, 1, 63)
+            R.text(sx + math.floor((STAGE - mw) / 2 + 0.5), sy + math.floor((STAGE - 14) / 2 + 0.5), msg, col, 1, 63)
         end
         R.out(sx, sy, STAGE, STAGE, (hover and usingBoxes) and PAL.accent or PAL.gray60, 1, 51, 1)
 
@@ -4797,10 +5579,10 @@ local function __installUI()
             R.rect(x, y, w, ROW_H, PAL.rowHover, 1, 57)
         end
         local tc = (selected or hit) and PAL.white or PAL.t220
-        local mw = (mark and mark ~= "") and (tw(mark) + 12) or 0
-        R.text(x + 10, y + 3, fit(text, w - 20 - mw), tc, 1, 62)
+        local mw = (mark and mark ~= "") and (tw(mark) + 14) or 0
+        R.text(x + 12, y + 3, fit(text, w - 24 - mw), tc, 1, 62)
         if mark and mark ~= "" then
-            R.text(x + w - 12 - tw(mark), y + 3, mark, markCol or PAL.accentHi, 1, 62)
+            R.text(x + w - 14 - tw(mark), y + 3, mark, markCol or PAL.accentHi, 1, 62)
         end
         return hit
     end
@@ -4816,17 +5598,29 @@ local function __installUI()
         return q
     end
 
-    -- Fieldset group box (Purrly): flat dark pane, 1px grey outline, square corners;
-    -- the group name sits in a gap in the top border (legend), exactly like Saviour's
-    -- "Ambolt" / "Settings" boxes.
-    local function paneBox(x, y, w, h, title)
+    local function paneFrame(x, y, w, h)
         R.rect(x, y, w, h, PAL.surface, 1, 52)
         R.out(x, y, w, h, PAL.gray60, 1, 53, 1)
+    end
+
+    -- Fieldset group box (Purrly): flat dark pane, 1px grey outline, square corners;
+    -- the group name sits in a gap in the top border, centered inside a 16px mask so
+    -- the glyphs never touch the border line.
+    local function paneBox(x, y, w, h, title)
+        paneFrame(x, y, w, h)
         if title and title ~= "" then
-            local t = fit(title, w - 30)
-            R.rect(x + 9, y - 6, tw(t) + 6, 14, PAL.surface, 1, 54)
-            R.text(x + 12, y - 6, t, PAL.accentHi, 1, 55)
+            local t = fit(title, w - 36)
+            R.rect(x + 12, y - 8, tw(t) + 10, 16, PAL.surface, 1, 54)
+            R.text(x + 17, y - 7, t, PAL.accentHi, 1, 55)
         end
+    end
+
+    -- List pane: title sits inside a header band above a hairline instead of cutting the
+    -- top border; rows start at ROWS_TOP, so the legend and the pager never crowd them.
+    local function paneHeader(x, y, w, h, title)
+        paneFrame(x, y, w, h)
+        R.text(x + 11, y + 5, fit(title or "", w - 22), PAL.accentHi, 1, 55)
+        R.rect(x + 1, y + 22, w - 2, 1, PAL.hair, 1, 51)
     end
 
     -- Pager "< page/pages >" right-aligned at xRight. Returns prevHit, nextHit.
@@ -4834,8 +5628,8 @@ local function __installUI()
         local s = "< " .. page .. "/" .. pages .. " >"
         local w = tw(s)
         local x = xRight - w
-        local prevHit = R.hit(x - 4, y - 5, 19, 23)
-        local nextHit = R.hit(x + w - 14, y - 5, 19, 23)
+        local prevHit = R.hit(x - 4, y - 4, 19, 21)
+        local nextHit = R.hit(x + w - 14, y - 4, 19, 21)
         local canPrev, canNext = page > 1, page < pages
         R.text(x, y, "<", canPrev and (prevHit and PAL.white or PAL.t220) or PAL.gray75, 1, 62)
         R.text(x + 2 * CHAR_W, y, page .. "/" .. pages, PAL.t160, 1, 62)
@@ -4854,6 +5648,32 @@ local function __installUI()
 
     function R.catName()
         return SKIN_CATS[R.scat] or "All"
+    end
+
+    -- Source list for the charm/finisher tabs: what the player actually carries, so the
+    -- swap renames the equipped item instead of an arbitrary catalog entry. Desired and
+    -- applied keys stay listed even if the loadout changed so they can always be undone.
+    local function cosSourceList(kind)
+        local out, seen = {}, {}
+        local eq = S.cos.equipped and S.cos.equipped[kind]
+        if eq then
+            for i = 1, #eq do
+                local n = eq[i]
+                if n and n ~= "" and not seen[n] then seen[n] = true out[#out + 1] = n end
+            end
+        end
+        for from in pairs(S.cos.desired[kind]) do
+            if not seen[from] then seen[from] = true out[#out + 1] = from end
+        end
+        for from in pairs(S.cos.applied[kind]) do
+            if not seen[from] then seen[from] = true out[#out + 1] = from end
+        end
+        if #out == 0 then
+            local list = S.cos.lists[kind] or {}
+            for i = 1, #list do out[i] = list[i] end
+        end
+        table.sort(out)
+        return out
     end
 
     local function computeModel()
@@ -4883,27 +5703,23 @@ local function __installUI()
             UI.wlist, UI.slist = {}, {}
             return
         end
-
         local kind = R.kind()
         local desired = kind and S.cos.desired[kind] or S.desired
         local cat = R.catName()
         UI.cat = cat
-        local wsrc = kind and S.cos.lists[kind] or S.weapons
+        local wsrc = S.weapons
         local wl
         local wkey = tostring(kind) .. "|" .. cat
-        if not UI.sortApplied and UI._wlCache and UI._wlCache.key == wkey and UI._wlCache.src == wsrc then
+        if kind then
+            wl = cosSourceList(kind)
+        elseif not UI.sortApplied and UI._wlCache and UI._wlCache.key == wkey and UI._wlCache.src == wsrc then
             wl = UI._wlCache.list
-            if kind then wl = S.cos.lists[kind] end
         else
-            if kind then
-                wl = S.cos.lists[kind]
-            else
-                wl = {}
-                for i = 1, #S.weapons do
-                    local w = S.weapons[i]
-                    local c = CATEGORY[w] or "Utility"
-                    if cat == "All" or c == cat then wl[#wl + 1] = w end
-                end
+            wl = {}
+            for i = 1, #S.weapons do
+                local w = S.weapons[i]
+                local c = CATEGORY[w] or "Utility"
+                if cat == "All" or c == cat then wl[#wl + 1] = w end
             end
             if not UI.sortApplied then UI._wlCache = { key = wkey, src = wsrc, list = wl } end
         end
@@ -4947,9 +5763,9 @@ local function __installUI()
         UI.spage = R.spage
         UI.slist = sl
 
-        -- Pane header labels: plain weapon/kind on the left, skin/kind on the right
-        R.str.leftHead = kind or "weapon"
-        R.str.rightHead = kind or "skin"
+        -- Pane header labels: source on the left, replacement on the right
+        R.str.leftHead = kind and "equipped" or "weapon"
+        R.str.rightHead = kind and "replace with" or "skin"
 
         -- Left rows: role names + on/wait marks
         for i = 1, N_ROWS do
@@ -5078,10 +5894,10 @@ local function __installUI()
         local st = R.str
         local lines = st.status or {}
         local c = st.ok == false and PAL.bad or PAL.accent
-        R.rect(12, STATUS_Y + 5, 5, 5, c, 1, 61)
+        R.rect(14, STATUS_Y + 5, 5, 5, c, 1, 61)
         for i = 1, 2 do
             if lines[i] and lines[i] ~= "" then
-                R.text(24, STATUS_Y + (i - 1) * 15, lines[i], PAL.t220, 1, 63)
+                R.text(26, STATUS_Y + (i - 1) * 15, lines[i], PAL.t220, 1, 63)
             end
         end
     end
@@ -5101,8 +5917,8 @@ local function __installUI()
 
     -- Pane pagers (inside the pane, top-right): left pages weapons, right pages skins.
     local function drawValueHeader()
-        local pgY = PANE_Y + 6
-        local lp, ln = pager(LEFT_X + LEFT_W - 11, pgY, R.wpage, R.wpages)
+        local pgY = PANE_Y + 5
+        local lp, ln = pager(LEFT_X + LEFT_W - 12, pgY, R.wpage, R.wpages)
         if R.clicked and lp then
             R.wpage -= 1
             R.spage = 1
@@ -5113,7 +5929,7 @@ local function __installUI()
             R.spage = 1
             S.uiDirty = true
         end
-        local rp, rn = pager(RIGHT_X + RIGHT_W - 11, pgY, R.spage, R.spages)
+        local rp, rn = pager(RIGHT_X + RIGHT_W - 12, pgY, R.spage, R.spages)
         if R.clicked and rp then
             R.spage -= 1
             S.uiDirty = true
@@ -5125,8 +5941,8 @@ local function __installUI()
     end
 
     local function drawValueList()
-        local lx, lw = LEFT_X + 5, LEFT_W - 10
-        local rx, rw = RIGHT_X + 5, RIGHT_W - 10
+        local lx, lw = LEFT_X + 7, LEFT_W - 14
+        local rx, rw = RIGHT_X + 7, RIGHT_W - 14
         for i = 1, N_ROWS do
             local y = math.floor(ROWS_TOP + (i - 1) * ROW_STEP)
             local lr = R.lrows[i]
@@ -5142,8 +5958,8 @@ local function __installUI()
     -- BODIES (green geometry/labels, Purrly Saviour square flat skin)
     -- ════════════════════════════════════════════════════════════════════════
     local function drawListBody()
-        paneBox(LEFT_X, PANE_Y, LEFT_W, PANE_H, R.str.leftHead or "weapon")
-        paneBox(RIGHT_X, PANE_Y, RIGHT_W, PANE_H, R.str.rightHead or "skin")
+        paneHeader(LEFT_X, PANE_Y, LEFT_W, PANE_H, R.str.leftHead or "weapon")
+        paneHeader(RIGHT_X, PANE_Y, RIGHT_W, PANE_H, R.str.rightHead or "skin")
         drawValueHeader()
         drawValueList()
         pvDraw()
@@ -5154,29 +5970,29 @@ local function __installUI()
         paneBox(FULL_X, PANE_Y, FULL_W, PANE_H, "spoof")
         local sp = R.spoof
         if not sp then
-            R.text(24, 88, "spoof backend not ready", PAL.t160, 1, 63)
+            R.text(28, 94, "spoof backend not ready", PAL.t160, 1, 63)
             return
         end
-        local lx = 24
-        local cx = FULL_X + FULL_W - 10 - BOX_W
+        local lx = 28
+        local cx = FULL_X + FULL_W - 16 - BOX_W
         local cw = BOX_W
 
         -- Row 1: Input (combo box), vertically centred with its label
         local cid = "sp_input"
         local open = R.curCombo == cid
-        R.text(lx, 88, "input (sent to server)", PAL.t220, 1, 63)
-        if comboBox(cx, 84, CONTROLS, sp.input, open) and R.clicked then
+        R.text(lx, 94, "input (sent to server)", PAL.t220, 1, 63)
+        if comboBox(cx, 90, CONTROLS, sp.input, open) and R.clicked then
             if open then
                 R.popup = nil
                 R.curCombo = nil
             else
                 R.curCombo = cid
-                R.popup = { id = cid, bx = cx, by = 84, x = cx, y = 84, opts = CONTROLS, sel = sp.input }
+                R.popup = { id = cid, bx = cx, by = 90, x = cx, y = 90, opts = CONTROLS, sel = sp.input }
             end
         end
 
         -- Row 2: Enabled checkbox
-        local en = checkbox(cx, 120, "spoof on", sp.enabled)
+        local en = checkbox(cx, 118, "spoof on", sp.enabled)
         if R.clicked and en ~= sp.enabled and SP then
             pcall(SP.setEnabled, en)
             S.uiDirty = true
@@ -5184,7 +6000,7 @@ local function __installUI()
 
         -- Row 3: verified badge checkbox (Player::HasVerifiedBadge byte, local only)
         local bd0 = sp.badge == true
-        local bd = checkbox(cx, 148, "verified badge", bd0)
+        local bd = checkbox(cx, 144, "verified badge", bd0)
         if R.clicked and bd ~= bd0 then
             if SP and type(SP.setBadge) == "function" then pcall(SP.setBadge, bd) end
             S.uiDirty = true
@@ -5210,21 +6026,21 @@ local function __installUI()
                 S.uiDirty = true
             end
         end
-        statRow("level (local only)", "level", sp.level, sp.editLevel, 176)
-        statRow("streak (local only)", "streak", sp.streak, sp.editStreak, 208)
+        statRow("level (local only)", "level", sp.level, sp.editLevel, 168)
+        statRow("streak (local only)", "streak", sp.streak, sp.editStreak, 194)
 
-        R.rect(lx, 240, FULL_W - 28, 1, PAL.hair, 1, 56)
-        R.text(lx, 248, "hybrid mode for server input. badge/level/streak are local only.", PAL.t160, 1, 63)
-        R.text(lx, 267, "enter saves    esc cancels    violet = applied, amber = waiting", PAL.t150, 1, 63)
+        R.rect(lx, 226, FULL_W - 32, 1, PAL.hair, 1, 56)
+        R.text(lx, 236, "hybrid mode for server input. badge/level/streak are local only.", PAL.t160, 1, 63)
+        R.text(lx, 252, "enter saves    esc cancels    violet = applied, amber = waiting", PAL.t150, 1, 63)
         local ss = SP and SP.state or {}
         local stxt = "spoof: " .. tostring(ss.status or "")
-        R.text(lx, 292, fit(stxt, FULL_W - 28), ((ss.enabled or ss.badge) and PAL.accentHi or PAL.t220), 1, 63)
+        R.text(lx, 276, fit(stxt, FULL_W - 32), ((ss.enabled or ss.badge) and PAL.accentHi or PAL.t220), 1, 63)
     end
 
     -- ── Settings body ─────────────────────────────────────────────────────────
     local function drawSettingsBody()
         paneBox(FULL_X, PANE_Y, FULL_W, PANE_H, "settings")
-        local lx = 24
+        local lx = 28
         local y = 96
         local before, v
 
@@ -5243,14 +6059,14 @@ local function __installUI()
         before = X.favOnly == true
         v = checkbox(lx, y, "favorites only", before)
         if R.clicked and v ~= before then X.favOnly = v S.uiDirty = true end
-        y += 32
+        y += 30
 
         R.text(lx, y + 4, "menu key", PAL.t220, 1, 63)
         local kl = R.capturing and "..." or keyLabel(CFG.toggleKey)
         if keybindButton(lx + 10 * CHAR_W, y, kl) and R.clicked and not R.capturing then
             startCapture()
         end
-        y += 34
+        y += 30
 
         local nfav = 0
         for _ in pairs(X.favs) do nfav += 1 end
@@ -5262,12 +6078,13 @@ local function __installUI()
             S.uiDirty = true
             setStatus(true, "favorites cleared")
         end
-        y += 34
+        y += 28
 
-        R.rect(lx, y - 4, FULL_W - 28, 1, PAL.hair, 1, 56)
-        R.text(lx, y + 4, fit("right-click a skin row to star/unstar it.  / focuses search.", FULL_W - 28), PAL.t160, 1, 63)
+        R.rect(lx, y - 6, FULL_W - 32, 1, PAL.hair, 1, 56)
+        y += 4
+        R.text(lx, y + 4, fit("right-click a skin row to star/unstar it.  / focuses search.", FULL_W - 32), PAL.t160, 1, 63)
         y += 18
-        R.text(lx, y + 4, fit("files: " .. CFG.dir .. "/  (ui.txt, ranks.txt, favorites.txt)", FULL_W - 28), PAL.t150, 1, 63)
+        R.text(lx, y + 4, fit("files: " .. CFG.dir .. "/  (ui.txt, ranks.txt, favorites.txt)", FULL_W - 32), PAL.t150, 1, 63)
     end
 
     -- ════════════════════════════════════════════════════════════════════════
@@ -5427,9 +6244,9 @@ local function __installUI()
     local function drawRanksBody()
         local rk = R.rank
         paneBox(FULL_X, PANE_Y, FULL_W, PANE_H, "rank visualizer")
-        local lx = 24
+        local lx = 28
 
-        local on = checkbox(lx, 98, "reveal hidden rank icons", rk.enabled)
+        local on = checkbox(lx, 94, "reveal hidden rank icons", rk.enabled)
         if R.clicked and on ~= rk.enabled then
             rk.enabled = on
             if on then
@@ -5446,7 +6263,7 @@ local function __installUI()
         end
 
         local src = rk.offsetSrc == "getvexor.fyi" and "getvexor.fyi" or "built-in default"
-        R.text(lx, 130, "visible offset: guiobject.visible = " .. rk.offset .. " (" .. src .. ")", PAL.t220, 1, 63)
+        R.text(lx, 124, "visible offset: guiobject.visible = " .. rk.offset .. " (" .. src .. ")", PAL.t220, 1, 63)
 
         local fetchTxt
         if rk.fetching then
@@ -5458,20 +6275,20 @@ local function __installUI()
         else
             fetchTxt = "offsets not loaded yet - toggle on to fetch"
         end
-        R.text(lx, 148, fit(fetchTxt, FULL_W - 28), rk.fetchErr and PAL.warn or PAL.t160, 1, 63)
+        R.text(lx, 142, fit(fetchTxt, FULL_W - 32), rk.fetchErr and PAL.warn or PAL.t160, 1, 63)
 
         local duel = rk.inDuel and "in duel ui" or "waiting for duel ui"
         local stats = "seen " .. rk.seen .. " icon(s), wrote " .. rk.written .. ", ticks " .. rk.steps
-        R.text(lx, 166, fit(duel .. "    " .. stats, FULL_W - 28), rk.inDuel and PAL.t220 or PAL.t150, 1, 63)
+        R.text(lx, 160, fit(duel .. "    " .. stats, FULL_W - 32), rk.inDuel and PAL.t220 or PAL.t150, 1, 63)
 
-        R.rect(lx, 190, FULL_W - 28, 1, PAL.hair, 1, 56)
-        R.text(lx, 202, "what it does", PAL.accentHi, 1, 63)
-        R.text(lx, 218, "1. fetches getvexor.fyi/offsets.json for the visible field offset", PAL.t220, 1, 63)
-        R.text(lx, 234, "2. every 0.25s walks the duel interface and scoreboard slots", PAL.t220, 1, 63)
-        R.text(lx, 250, "3. any rank icon whose visible byte is 0 is written to 1", PAL.t220, 1, 63)
-        R.text(lx, 270, "covers the top-team rank badge and every scoreboard player slot.", PAL.t160, 1, 63)
+        R.rect(lx, 184, FULL_W - 32, 1, PAL.hair, 1, 56)
+        R.text(lx, 194, "what it does", PAL.accentHi, 1, 63)
+        R.text(lx, 212, "1. fetches getvexor.fyi/offsets.json for the visible field offset", PAL.t220, 1, 63)
+        R.text(lx, 228, "2. every 0.25s walks the duel interface and scoreboard slots", PAL.t220, 1, 63)
+        R.text(lx, 244, "3. any rank icon whose visible byte is 0 is written to 1", PAL.t220, 1, 63)
+        R.text(lx, 262, "covers the top-team rank badge and every scoreboard player slot.", PAL.t160, 1, 63)
 
-        if button(lx, 294, tw("refetch offsets") + 24, 21, "refetch offsets", true) and R.clicked then
+        if button(lx, 280, tw("refetch offsets") + 24, 22, "refetch offsets", true) and R.clicked then
             rk.tried = false
             rk.fetchedAt = 0
             rk.fetchErr = nil
@@ -5479,12 +6296,12 @@ local function __installUI()
             S.uiDirty = true
         end
         if rk.lastErr then
-            R.text(lx + 140, 298, fit("last error: " .. rk.lastErr, FULL_W - 28 - 140), PAL.bad, 1, 63)
+            R.text(lx + 140, 285, fit("last error: " .. rk.lastErr, FULL_W - 32 - 140), PAL.bad, 1, 63)
         end
     end
 
     -- ════════════════════════════════════════════════════════════════════════
-    -- MAIN MENU (window-local coordinates; 600x443; Purrly Saviour square look)
+    -- MAIN MENU (window-local coordinates; 660x438; Purrly Saviour square look)
     -- ════════════════════════════════════════════════════════════════════════
     local dragging = false
     local dragDX, dragDY = 0, 0
@@ -5518,30 +6335,36 @@ local function __installUI()
         R.rect(1, 1, WIN_W - 2, WIN_H - 2, PAL.surface, 1, 48)
 
         -- Title in the top strip: "rivals" white + "skinchanger" violet (crisp pixel font)
-        R.text(12, TITLE_Y, "rivals", PAL.white, 1, 54)
-        R.text(12 + 7 * CHAR_W, TITLE_Y, "skinchanger", PAL.accentHi, 1, 54)
+        R.text(14, TITLE_Y, "rivals", PAL.white, 1, 54)
+        R.text(14 + 7 * CHAR_W, TITLE_Y, "skinchanger", PAL.accentHi, 1, 54)
 
-        -- Purrly tab strip: full-width outlined inset bar, lowercase tabs packed left;
-        -- active tab = flat violet-tinted chip with a violet outline (square).
+        -- Purrly tab strip: full-width inset bar; square chips sized to their label and
+        -- spread evenly across the bar so nothing sits jammed against the left border.
         R.rect(TB_X, TB_Y, TB_W, TB_H, PAL.inset, 1, 53)
         R.out(TB_X, TB_Y, TB_W, TB_H, PAL.gray60, 1, 54, 1)
+        local chipPad = 18
+        local sumW = 0
+        for i = 1, #TABS do sumW += tw(TABS[i]) + chipPad end
         local gap = 6
-        local cur = TB_X + 10
-        local labelY = TB_Y + 5
+        if #TABS > 1 then
+            gap = math.clamp(math.floor((TB_W - 16 - sumW) / (#TABS - 1)), 6, 20)
+        end
+        local cur = TB_X + math.floor((TB_W - (sumW + gap * (#TABS - 1))) / 2)
+        local labelY = TB_Y + 6
         for i = 1, #TABS do
             local label = TABS[i]
             local act = R.tab == i
             local w = tw(label)
-            local chipW = w + 14
-            local hit = R.hit(cur - 7, TB_Y + 2, chipW, TB_H - 4)
+            local chipW = w + chipPad
+            local hit = R.hit(cur, TB_Y + 3, chipW, TB_H - 6)
             if act then
-                R.rect(cur - 7, TB_Y + 2, chipW, TB_H - 4, PAL.accentBg, 1, 55)
-                R.out(cur - 7, TB_Y + 2, chipW, TB_H - 4, PAL.accent, 1, 56, 1)
+                R.rect(cur, TB_Y + 3, chipW, TB_H - 6, PAL.accentBg, 1, 55)
+                R.out(cur, TB_Y + 3, chipW, TB_H - 6, PAL.accent, 1, 56, 1)
             elseif hit then
-                R.rect(cur - 7, TB_Y + 2, chipW, TB_H - 4, PAL.rowHover, 1, 55)
+                R.rect(cur, TB_Y + 3, chipW, TB_H - 6, PAL.rowHover, 1, 55)
             end
             local col = act and PAL.accentHi or (hit and PAL.white or PAL.t120)
-            R.text(cur, labelY, label, col, 1, 57)
+            R.text(cur + math.floor((chipW - w) / 2), labelY, label, col, 1, 57)
             if R.clicked and hit and not act then
                 local wasSpoof = R.tab == TAB_SPOOF
                 local beforeKind = R.kind()
@@ -5565,9 +6388,10 @@ local function __installUI()
             cur += chipW + gap
         end
 
-        -- Purrly sub-tab row: flat lowercase categories; active = violet text + 2px underline
-        if R.tab == TAB_SKINS or R.tab == TAB_CHARMS or R.tab == TAB_FINISHERS then
-            local sx = 12
+        -- Purrly sub-tab row: flat lowercase categories; active = violet text + 2px underline.
+        -- Skin categories only belong to the skins tab; cosmetics show a one-line hint instead.
+        if R.tab == TAB_SKINS then
+            local sx = 20
             for i = 1, #SKIN_CATS do
                 local label = string.lower(SKIN_CATS[i])
                 local w = tw(label)
@@ -5583,8 +6407,12 @@ local function __installUI()
                     R.wpage, R.spage = 1, 1
                     S.uiDirty = true
                 end
-                sx += w + 14
+                sx += w + 16
             end
+        elseif R.tab == TAB_CHARMS then
+            R.text(20, CAT_Y, "pick the charm you carry on the left, then what it should show as on the right", PAL.t160, 1, 55)
+        elseif R.tab == TAB_FINISHERS then
+            R.text(20, CAT_Y, "pick the finisher you carry on the left, then what it should play as on the right", PAL.t160, 1, 55)
         end
 
         -- Body
@@ -5600,14 +6428,14 @@ local function __installUI()
 
         -- Footer (green format): enabled checkbox + search + favs, restore + clear all
         -- pinned to the right edge; Purrly square controls, primary buttons solid violet.
-        local en = checkbox(12, 374, "enabled", S.enabled == true)
+        local en = checkbox(14, FOOT_Y + 7, "enabled", S.enabled == true)
         if R.clicked and en ~= (S.enabled == true) then
             S.enabled = en
             S.uiDirty = true
         end
         if R.tab == TAB_SKINS or R.tab == TAB_CHARMS or R.tab == TAB_FINISHERS then
             drawSearchBox()
-            if button(FAVS_X, FOOT_Y, FAVS_W, 21, "favs", X.favOnly == true) and R.clicked then
+            if button(FAVS_X, FOOT_Y, FAVS_W, BTN_H, "favs", X.favOnly == true) and R.clicked then
                 X.favOnly = not X.favOnly
                 R.spage = 1
                 S.uiDirty = true
@@ -5617,17 +6445,17 @@ local function __installUI()
         local restoreW = tw("restore") + 20
         local clearX = RIGHT_EDGE + 1 - clearW
         local restoreX = clearX - 7 - restoreW
-        if button(restoreX, FOOT_Y, restoreW, 21, "restore", true) and R.clicked then
+        if button(restoreX, FOOT_Y, restoreW, BTN_H, "restore", true) and R.clicked then
             restoreSelected()
         end
-        if button(clearX, FOOT_Y, clearW, 21, "clear all", true) and R.clicked then
+        if button(clearX, FOOT_Y, clearW, BTN_H, "clear all", true) and R.clicked then
             clearAll()
             setStatus(true, "cleared: restoring every skin...")
             S.uiDirty = true
         end
 
         -- Hairline above status strip + status line
-        R.rect(10, DIVIDER_Y, FULL_W, 1, PAL.hair, 1, 56)
+        R.rect(FULL_X, DIVIDER_Y, FULL_W, 1, PAL.hair, 1, 56)
         drawStatus()
 
         -- Popup on top of the menu (always last). Hover gating off; if the popup was
@@ -5653,7 +6481,7 @@ local function __installUI()
         -- Window drag: grab the title strip
         if R.clicked and not R.capturing then
             local mx, my = R.mx, R.my
-            if mx >= R.ox and mx <= R.ox + WIN_W and my >= R.oy and my <= R.oy + 22 then
+            if mx >= R.ox and mx <= R.ox + WIN_W and my >= R.oy and my <= R.oy + 25 then
                 dragging = true
                 dragDX = mx - UI.x
                 dragDY = my - UI.y
@@ -5956,12 +6784,16 @@ _G.RivalsSkins = {
     state = S,
     ui = UI,
     rank = R.rank,
+    reset = Core.reset,
     pick = pick,
     pickCos = pickCos,
     clearAll = clearAll,
     refreshUI = R.refresh,
     placeUI = R.placeUI,
     saveUI = saveUI,
+    invEntries = function()
+        return Inv.entries
+    end,
     setOpen = function(v)
         UI.open = v == nil and (not UI.open) or v == true
         X.focus = false
@@ -6000,33 +6832,10 @@ task.spawn(function()
     pcall(makefolder, CFG.dir)
     loadPicks()
     loadCos()
+    loadCosState()
     pcall(X.loadAll)
-    -- This thread sleeps via task.wait only through tickYield, which parks it with
-    -- coroutine.yield; Heartbeat resumes it. Finalize disconnects the callback.
-    tickThread = coroutine.running()
-    local tickConn = nil
-    local okTc, tc = pcall(function()
-        return game:GetService("RunService").Heartbeat:Connect(function()
-            if tickResume.active and os.clock() >= tickResume.at then
-                tickResume.active = false
-                local co = tickThread
-                local okr, err = coroutine.resume(co)
-                if not okr then
-                    log("tick resume failed: %s", tostring(err))
-                    tickResume.active = false
-                    tickThread = nil
-                end
-            end
-        end)
-    end)
-    if okTc and tc then
-        tickConn = tc
-        S.tickConn = tc
-        log("tick loop: heartbeat connected")
-    else
-        log("tick loop: heartbeat failed (%s) - using wait loop", tostring(tc))
-        tickThread = nil
-    end
+    -- Ordinary loop: tickYield is plain task.wait now, no Heartbeat resume and no parked
+    -- coroutine across a server change. A teleport tears the whole VM down cleanly.
     while S.running and not S.stopReq do
         S.inTick = true
         S.inTickAbort = false
@@ -6075,10 +6884,10 @@ task.spawn(function()
     end
     tickThread = nil
     tickResume.active = false
-    if tickConn then pcall(function() tickConn:Disconnect() end) end
-    if S.tickConn == tickConn then S.tickConn = nil end
     finalize()
 end)
+
+task.spawn(Cos.watchLoop)
 
 task.spawn(function()
     local ok, err = pcall(R.build)
@@ -6095,67 +6904,188 @@ end)
 -- scripts die there unless they queued a loader for the next server. The queued chunk
 -- downloads the same file again; picks/settings come from disk and an old instance (if it
 -- somehow survived) stops itself at the top of the script.
+--
+-- Hard-won rules for this loader (2026-12 crash investigation):
+--   * No task.wait and no task.spawn. Matcha's task.wait can strand a thread forever and a
+--     stranded loader thread was the suspected cause of the LuaVM crashing on manual restart.
+--   * All waiting is done on RunService.Heartbeat callbacks; nothing blocks.
+--   * Every step appends to rivals_skins/boot.txt so the next failed auto-run leaves a trail
+--     instead of dying silently.
 pcall(function()
     if type(queue_on_teleport) ~= "function" then return end
-    queue_on_teleport([[
--- Reload only inside RIVALS. Joining any other experience must not run the script.
--- Runs once per LuaVM: if several copies of this loader were queued, only the first
--- one proceeds, so a teleport never starts two copies of the script.
-local function rivalsMain()
-    if _G.__RIVALS_AUTORELOADED then return end
-    local gid = game.GameId or 0
-    local pid = game.PlaceId or 0
-    local rivals = gid == 6035872082 or pid == 17625359962
-    local unknown = gid == 0 and pid == 0
-    if not (rivals or unknown) then return end
-    _G.__RIVALS_AUTORELOADED = true
-    -- Stay off the teleport handler thread and let the new server's DataModel settle.
-    task.spawn(function()
-        -- Wait for the new server, then keep polling while the 1v1 arena is loading so a slow
-        -- load still runs the script (max 90 s). Joining a non-Rivals game aborts at once.
-        local waited = 0
-        while waited < 90 do
-            task.wait(1)
-            waited += 1
-            local g2 = game.GameId or 0
-            local p2 = game.PlaceId or 0
-            local rivals2 = g2 == 6035872082 or p2 == 17625359962
-            local unknown2 = g2 == 0 and p2 == 0
-            if not (rivals2 or unknown2) then return end
-            -- Start as soon as the new server reports loaded (one 1 s tick minimum); the
-            -- script itself has its own writeHold before touching memory, so waiting longer
-            -- here only delayed the first apply.
-            if waited >= 1 then
-                local okLoad, loaded2 = pcall(function() return game:IsLoaded() end)
-                if (not okLoad) or loaded2 ~= false then break end
+    local oldJob = ""
+    local oldAddr = 0
+    pcall(function() oldJob = tostring(game.JobId or "") end)
+    pcall(function() oldAddr = tonumber(game.Address) or 0 end)
+    local header = "local OLD_JOB = " .. string.format("%q", oldJob) .. "\nlocal OLD_ADDR = " .. tostring(oldAddr) .. "\n"
+    local body = [==[
+local function boot(msg)
+    pcall(function()
+        pcall(makefolder, "rivals_skins")
+        local p = "rivals_skins/boot.txt"
+        local stamp = "?"
+        pcall(function() stamp = os.date("%H:%M:%S") end)
+        local line = stamp .. " " .. tostring(msg) .. "\n"
+        local okr, cur = pcall(readfile, p)
+        if okr and type(cur) == "string" and #cur > 6000 then pcall(writefile, p, "") okr = false end
+        if okr then pcall(appendfile, p, line) else pcall(writefile, p, line) end
+    end)
+end
+
+local function field(obj, name)
+    local ok, v = pcall(function() return obj[name] end)
+    if ok then return v end
+    return nil
+end
+
+local function isRivals()
+    local g = tonumber(field(game, "GameId")) or 0
+    local p = tonumber(field(game, "PlaceId")) or 0
+    if g == 6035872082 or p == 17625359962 then return true end
+    return g == 0 and p == 0
+end
+
+local function fetchSource()
+    local src = nil
+    pcall(function()
+        for _, fname in ipairs({ "rivals_skin_changer_hybrid.lua", "rivals_skin_changer_opensrc.lua" }) do
+            if not src then
+                local okL, localSrc = pcall(readfile, fname)
+                if okL and type(localSrc) == "string" and #localSrc > 1000 then src = localSrc end
             end
         end
-        local g2 = game.GameId or 0
-        local p2 = game.PlaceId or 0
-        local rivals2 = g2 == 6035872082 or p2 == 17625359962
-        local unknown2 = g2 == 0 and p2 == 0
-        if not (rivals2 or unknown2) then return end
-        -- Prefer the local copy saved in the Matcha workspace (hybrid name first, then the
-        -- GitHub file name); fall back to the full script hosted on GitHub.
-        local src = nil
-        pcall(function()
-            for _, fname in ipairs({ "rivals_skin_changer_hybrid.lua", "rivals_skin_changer_opensrc.lua" }) do
-                if not src then
-                    local localSrc = readfile(fname)
-                    if type(localSrc) == "string" and #localSrc > 1000 then src = localSrc end
+    end)
+    if not src then
+        local okH, up = pcall(httpget, "https://raw.githubusercontent.com/qrrlindao/rivals-skin-changer/refs/heads/main/rivals_skin_changer_opensrc.lua")
+        if okH and type(up) == "string" and #up > 1000 then src = up end
+    end
+    return src
+end
+
+local function heartbeat()
+    local ok, rs = pcall(function() return RunService end)
+    if ok and rs then return rs end
+    local okg, rs2 = pcall(function() return game:GetService("RunService") end)
+    if okg then return rs2 end
+    return nil
+end
+
+local loadNow
+local attempts = 0
+
+local function scheduleRetry(why)
+    if attempts >= 3 then return end
+    local rs = heartbeat()
+    if not rs then return end
+    local n = 0
+    local conn = nil
+    pcall(function()
+        conn = rs.Heartbeat:Connect(function()
+            n += 1
+            if n >= 240 then
+                if conn then pcall(function() conn:Disconnect() end) end
+                conn = nil
+                pcall(loadNow, why .. " retry#" .. tostring(attempts + 1))
+            end
+        end)
+    end)
+end
+
+loadNow = function(why)
+    if _G.__RIVALS_AUTORELOADED then boot("load skipped: guard already set"); return end
+    if not isRivals() then boot("abort: not rivals place=" .. tostring(field(game, "PlaceId"))); return end
+    _G.__RIVALS_AUTORELOADED = true
+    attempts += 1
+    local src = fetchSource()
+    if not src then
+        _G.__RIVALS_AUTORELOADED = nil
+        boot("load failed: no source (local readfile + github both empty)")
+        scheduleRetry(why)
+        return
+    end
+    boot("loading source bytes=" .. tostring(#src) .. " via " .. tostring(why))
+    local chunk, cerr = loadstring(src)
+    if not chunk then
+        _G.__RIVALS_AUTORELOADED = nil
+        boot("loadstring error: " .. tostring(cerr))
+        scheduleRetry(why)
+        return
+    end
+    local ok, rerr = pcall(chunk)
+    if not ok then
+        _G.__RIVALS_AUTORELOADED = nil
+        boot("runtime error: " .. tostring(rerr))
+        scheduleRetry(why)
+        return
+    end
+    boot("loaded ok: script running")
+end
+
+local function waitUntil(cond, maxFrames, label)
+    local rs = heartbeat()
+    if not rs then
+        boot("heartbeat unavailable -> loading now")
+        loadNow(label .. " (no heartbeat)")
+        return
+    end
+    local frames, done, conn = 0, false, nil
+    local okc, cerr = pcall(function()
+        conn = rs.Heartbeat:Connect(function()
+            if done then return end
+            frames += 1
+            local okp, hit = pcall(cond)
+            if (okp and hit) or frames >= maxFrames then
+                done = true
+                if conn then pcall(function() conn:Disconnect() end) end
+                conn = nil
+                boot(label .. " after " .. tostring(frames) .. " frame(s)")
+                local function go()
+                    local okk, e = pcall(loadNow, label)
+                    if not okk then boot("load call error: " .. tostring(e)) end
+                end
+                if type(task) == "table" and type(task.defer) == "function" then
+                    local okd, de = pcall(task.defer, go)
+                    if not okd then boot("defer failed: " .. tostring(de)) go() end
+                else
+                    go()
                 end
             end
         end)
-        if not src then
-            local ok, up = pcall(httpget, "https://raw.githubusercontent.com/qrrlindao/rivals-skin-changer/refs/heads/main/rivals_skin_changer_opensrc.lua")
-            if ok and type(up) == "string" and #up > 1000 then src = up end
-        end
-        if src then
-            local f = loadstring(src)
-            if f then pcall(f) end
-        end
     end)
+    if not okc then
+        boot("heartbeat connect error: " .. tostring(cerr))
+        loadNow(label .. " (connect failed)")
+    end
 end
-rivalsMain()
-]])
+
+local curAddr = tonumber(field(game, "Address")) or 0
+local curJob = tostring(field(game, "JobId") or "")
+local okLoad, loaded = pcall(function() return game:IsLoaded() end)
+boot("handler enter job=" .. curJob .. " addr=" .. string.format("%x", curAddr)
+    .. " oldJob=" .. tostring(OLD_JOB) .. " oldAddr=" .. string.format("%x", tonumber(OLD_ADDR) or 0)
+    .. " loaded=" .. tostring(okLoad and loaded or "?"))
+
+if _G.__RIVALS_AUTORELOADED then boot("skip: already autorun in this vm"); return end
+if not isRivals() then boot("skip: not a rivals server"); return end
+
+local sameWorld = (OLD_ADDR > 0 and curAddr == OLD_ADDR) or (OLD_JOB ~= "" and curJob == OLD_JOB)
+if sameWorld then
+    -- The handler ran inside the old DataModel (before the teleport finished). Wait for the
+    -- address/job to change, then load; the VM swap usually kills this thread anyway.
+    waitUntil(function()
+        local a = tonumber(field(game, "Address")) or 0
+        local j = tostring(field(game, "JobId") or "")
+        return (a > 0 and (tonumber(OLD_ADDR) or 0) > 0 and a ~= tonumber(OLD_ADDR))
+            or (j ~= "" and OLD_JOB ~= "" and j ~= OLD_JOB)
+    end, 3600, "old world left")
+elseif okLoad and loaded ~= false then
+    loadNow("fresh world immediate")
+else
+    waitUntil(function()
+        local ok2, l2 = pcall(function() return game:IsLoaded() end)
+        return ok2 and l2 ~= false
+    end, 900, "fresh world loaded")
+end
+]==]
+    queue_on_teleport(header .. body)
 end)
