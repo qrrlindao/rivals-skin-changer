@@ -5016,67 +5016,27 @@ local function __installUI()
         return nil
     end
 
-    -- Roblox thumbnail for an Image asset (retries while the thumbnail renders).
-    local function pvThumbPng(assetId)
-        local hs = game:GetService("HttpService")
-        local url = THUMB_URL .. tostring(assetId) .. "&size=150x150&format=Png"
-        for _ = 1, 4 do
-            local okj, jr = pcall(httpget, url)
-            if not okj or type(jr) ~= "string" or #jr < 20 then return nil end
-            local okd, j = pcall(function() return hs:JSONDecode(jr) end)
-            if not okd or type(j) ~= "table" or type(j.data) ~= "table" or type(j.data[1]) ~= "table" then
-                return nil
-            end
-            local d = j.data[1]
-            if d.state == "Completed" then
-                if type(d.imageUrl) ~= "string" then return nil end
-                local okb, png = pcall(httpget, d.imageUrl)
-                if okb and pvIsPng(png) then return png end
-                return nil
-            elseif d.state ~= "Pending" then
-                return nil
-            end
-            task.wait(0.35)
-        end
-        return nil
-    end
-
-    local function pvFetchIcon(info)
-        if info.mode == "url" then
-            local ok, png = pcall(httpget, info.url)
-            if ok and pvIsPng(png) then return png end
-            return nil
-        end
-        if type(info.cdn) == "string" and info.cdn ~= "" then
-            local ok, png = pcall(httpget, info.cdn)
-            if ok and pvIsPng(png) then return png end
-        end
-        return pvThumbPng(info.assetId)
-    end
-
-    -- ── background worker: load catalogs once, then serve icon jobs ──────────
+    -- ── metadata: local cache only, loaded synchronously on first preview draw ──
+    -- No background worker and no httpget anywhere. Matcha's httpget is synchronous and
+    -- blocks the VM thread; a download in flight when the game teleports is what wedged
+    -- the Lua VM reset. Icons come from the disk cache (or the live 3D model fallback).
     local function pvLoadMeta()
         local hs = game:GetService("HttpService")
-        local function fetchText(name, url, minLen)
+        local function fetchText(name, minLen)
             local okc, cached = pcall(readfile, PV_DIR .. name)
             if okc and type(cached) == "string" and #cached >= minLen then return cached end
-            local okh, body = pcall(httpget, url)
-            if okh and type(body) == "string" and #body >= minLen then
-                pcall(writefile, PV_DIR .. name, body)
-                return body
-            end
             return nil
         end
 
         -- 1) skin icon map: weapon -> skin -> { assetId, cdnUrl, rarity }
-        local raw = fetchText("skin_map.txt", SKIN_MAP_URL, 1000)
+        local raw = fetchText("skin_map.txt", 1000)
         if raw then
             local okd, mp = pcall(function() return hs:JSONDecode(raw) end)
             if okd and type(mp) == "table" then PV.skinMap = mp end
         end
 
         -- 2) cosmetics index: FINISHERS and CHARMS as [name, rarity, icon file]
-        local cs = fetchText("cosmetics.txt", COS_URL, 1000)
+        local cs = fetchText("cosmetics.txt", 1000)
         if cs then
             local fi = string.find(cs, "window.FINISHERS", 1, true)
             local ci = string.find(cs, "window.CHARMS", 1, true)
@@ -5094,44 +5054,14 @@ local function __installUI()
         end
     end
 
-    local function pvWorker()
-        pcall(pvLoadMeta)
-        PV.metaLoaded = true
-        while S.running and not S.dead do
-            local job = PV.job
-            if job and job.id ~= PV.jobDoneId then
-                PV.jobDoneId = job.id
-                local ok, png = pcall(pvFetchIcon, job.info)
-                if ok and pvIsPng(png) then
-                    PV.icons[job.key] = png
-                    PV.iconOrder[#PV.iconOrder + 1] = job.key
-                    pcall(writefile, job.path, png)
-                else
-                    PV.iconFail[job.key] = os.clock()
-                end
-                if PV.job and PV.job.id == job.id then PV.job = nil end
-            end
-            task.wait(0.05)
-        end
-    end
-
     local function pvEnsureWorker()
         if PV.worker then return end
-        local okTask = type(task) == "table" and type(task.spawn) == "function" and type(task.wait) == "function"
-        if not okTask or type(httpget) ~= "function" or type(Drawing) ~= "table" then return end
-        if type(readfile) ~= "function" or type(writefile) ~= "function" then return end
         PV.canWorker = true
         PV.worker = true
-        local ok = pcall(function()
-            task.spawn(function()
-                local okw, e = pcall(pvWorker)
-                if not okw then
-                    PV.metaLoaded = true
-                    pcall(log, "preview worker: %s", tostring(e))
-                end
-            end)
-        end)
-        if not ok then PV.worker = false end
+        if not PV.metaLoaded then
+            pcall(pvLoadMeta)
+            PV.metaLoaded = true
+        end
     end
 
     local function pvGetImage()
@@ -5306,17 +5236,10 @@ local function __installUI()
                         png = data
                     end
                 end
-                if not png then
-                    local failAt = PV.iconFail[pkey]
-                    if not failAt or now - failAt > 6 then
-                        if not (PV.job and PV.job.key == pkey) then
-                            PV.jobSeq = PV.jobSeq + 1
-                            PV.job = {
-                                id = PV.jobSeq, key = pkey, info = info,
-                                path = PV_DIR .. info.key .. ".txt",
-                            }
-                        end
-                    end
+                if not png and PV.iconFail[pkey] == nil then
+                    -- Nothing in memory or on disk: no network fetch. Mark it unavailable so
+                    -- the renderer drops straight to the 3D model fallback.
+                    PV.iconFail[pkey] = now
                 end
             end
         end
@@ -6093,62 +6016,17 @@ local function __installUI()
     local function rankFetch()
         local rk = R.rank
         if rk.fetching then return end
-        rk.fetching = true
+        -- Matcha's httpget is synchronous: it blocks the whole Lua VM thread until the
+        -- response arrives. A fetch in flight when Roblox starts a teleport is the thing
+        -- that wedges Matcha's LuaVM reset (window hangs, boot never runs). No network
+        -- calls from the running script: use the built-in offset.
+        rk.fetching = false
+        rk.offset = RANK_DEFAULT_OFFSET
+        rk.offsetSrc = "default"
         rk.fetchErr = nil
-        local function work()
-            if type(httpget) ~= "function" then
-                rk.offset, rk.offsetSrc, rk.fetchErr = RANK_DEFAULT_OFFSET, "default", "httpget unavailable"
-            else
-                local ok, res = pcall(function()
-                    local raw = httpget(RANK_URL)
-                    if type(raw) ~= "string" or raw == "" then error("empty response") end
-                    local hs = game:GetService("HttpService")
-                    local dec = hs:JSONDecode(raw)
-                    local v = dec and dec.Offsets and dec.Offsets.GuiObject and dec.Offsets.GuiObject.Visible
-                    if type(v) ~= "number" then error("Offsets.GuiObject.Visible missing") end
-                    return v
-                end)
-                if ok and type(res) == "number" and res > 0 and res < 0x10000 then
-                    rk.offset = math.floor(res)
-                    rk.offsetSrc = "getvexor.fyi"
-                else
-                    rk.offset = RANK_DEFAULT_OFFSET
-                    rk.offsetSrc = "default"
-                    rk.fetchErr = ok and "bad offset value" or tostring(res)
-                end
-            end
-            rk.fetching = false
-            rk.fetchedAt = os.clock()
-            rk.tried = true
-            if R.tab == TAB_RANKS and rk.enabled then
-                if rk.fetchErr then
-                    pcall(setStatus, false, "offsets fetch failed - using default %d", rk.offset)
-                elseif rk.offsetSrc == "getvexor.fyi" then
-                    pcall(setStatus, true, "getvexor offsets loaded: visible = %d", rk.offset)
-                end
-            end
-            S.uiDirty = true
-        end
-        if type(task) == "table" and type(task.spawn) == "function" then
-            task.spawn(function()
-                local ok, err = pcall(work)
-                if not ok then
-                    rk.fetching = false
-                    rk.tried = true
-                    rk.fetchedAt = os.clock() - 540 -- retry in ~60s instead of 10 min
-                    rk.offset = RANK_DEFAULT_OFFSET
-                    rk.offsetSrc = "default"
-                    rk.fetchErr = tostring(err)
-                    if R.tab == TAB_RANKS and rk.enabled then
-                        pcall(setStatus, false, "offsets fetch failed - using default %d", rk.offset)
-                    end
-                    S.uiDirty = true
-                end
-            end)
-        else
-            local ok = pcall(work)
-            if not ok then rk.fetching = false rk.tried = true rk.fetchErr = "fetch crashed" end
-        end
+        rk.fetchedAt = os.clock()
+        rk.tried = true
+        S.uiDirty = true
     end
 
     local function rankFc(o, n)
@@ -7043,12 +6921,9 @@ local function waitUntil(cond, maxFrames, label)
                     local okk, e = pcall(loadNow, label)
                     if not okk then boot("load call error: " .. tostring(e)) end
                 end
-                if type(task) == "table" and type(task.defer) == "function" then
-                    local okd, de = pcall(task.defer, go)
-                    if not okd then boot("defer failed: " .. tostring(de)) go() end
-                else
-                    go()
-                end
+                -- Matcha's task.defer is a documented no-op: using it here ate the reload
+                -- silently. Call loadNow directly so the queued loader actually runs.
+                go()
             end
         end)
     end)
