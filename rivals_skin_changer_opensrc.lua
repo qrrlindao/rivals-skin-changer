@@ -58,6 +58,8 @@ local S = {
     picksPending = false,
     queue = {},
     applied = {},
+    lastSwap = {},
+    partialRestore = {},
     over = {},
     retry = {},
     defRetry = {},
@@ -132,6 +134,7 @@ end
             input = "Gamepad", -- option sent to SetControls (saved)
             level = "", -- digits, "" = original (saved)
             streak = "", -- digits, "" = original (saved)
+            badge = false, -- verified badge spoof, local only (saved)
             sent = nil, -- option the server currently has from us; nil = not spoofed
             lastSend = nil, -- os.clock() of the last attempt
             lastErr = nil, -- last send error, so a retry loop does not notify every time
@@ -141,6 +144,8 @@ end
 
         local Failed, Held = {}, {}
         local StatRecs = {} -- id -> { key, orig, new, set, world }
+        local BadgeRec = { world = 0, addr = 0, orig = nil } -- verified badge slot: last write + original byte
+        local BADGE_OFFSET = 0x405 -- Player::HasVerifiedBadge (bool byte)
 
         local function worldNow()
             return game.Address or 0
@@ -169,6 +174,7 @@ end
                 "input=" .. tostring(S.input),
                 "level=" .. tostring(S.level),
                 "streak=" .. tostring(S.streak),
+                "badge=" .. tostring(S.badge),
             }, "\n"))
         end
 
@@ -182,6 +188,8 @@ end
                     S.input = v
                 elseif k == "level" or k == "streak" then
                     S[k] = digitsOf(v)
+                elseif k == "badge" then
+                    S.badge = (v == "true")
                 end
             end
         end
@@ -318,6 +326,57 @@ end
             Held, Failed = {}, {}
         end
 
+        -- Verified badge (local only): Player::HasVerifiedBadge bool at player struct + 0x405.
+        -- Writes a byte (Matcha memory_write has no bool type); the original byte is kept
+        -- and restored when the toggle goes off or the script stops.
+        local function badgePlayerAddr()
+            local lp = Players.LocalPlayer
+            if not lp then return 0 end
+            local a = lp.Address
+            if type(a) ~= "number" or a <= 0x10000 then return 0 end
+            return a
+        end
+
+        local function applyBadge()
+            if not S.badge then return end
+            local dm = worldNow()
+            if dm == 0 then return end
+            local a = badgePlayerAddr()
+            if a == 0 then return end
+            if BadgeRec.addr ~= a or BadgeRec.world ~= dm then
+                local okr, orig = pcall(memory_read, "byte", a + BADGE_OFFSET)
+                BadgeRec = { world = dm, addr = a, orig = (okr and tonumber(orig)) or 0 }
+            end
+            local okw, e = pcall(memory_write, "byte", a + BADGE_OFFSET, 1)
+            if okw then
+                Held.badge = true
+                Failed.badge = nil
+            else
+                Failed.badge = true
+                S.status = "badge: " .. tostring(e)
+            end
+        end
+
+        local function restoreBadge()
+            if BadgeRec.addr ~= 0 and BadgeRec.world == worldNow() then
+                pcall(memory_write, "byte", BadgeRec.addr + BADGE_OFFSET, BadgeRec.orig or 0)
+            end
+            BadgeRec = { world = 0, addr = 0, orig = nil }
+            Held.badge, Failed.badge = nil, nil
+        end
+
+        local function setBadge(on)
+            S.badge = on == true
+            if S.badge then
+                applyBadge()
+                say("verified badge on (local only)")
+            else
+                restoreBadge()
+                say("verified badge off")
+            end
+            save()
+        end
+
         local setEnabled -- forward, setStat turns the spoof on
 
         local function setStat(key, raw)
@@ -438,6 +497,7 @@ end
             if S.sent and S.sent ~= "MouseKeyboard" then sendInput("MouseKeyboard") end
             S.sent = nil
             restoreStats()
+            restoreBadge()
         end
 
         pcall(makefolder, CFG.dir)
@@ -454,6 +514,7 @@ end
                         -- originals cannot be restored. Start fresh on the new world's objects.
                         statWorld = dm
                         StatRecs, Held, Failed = {}, {}, {}
+                        BadgeRec = { world = 0, addr = 0, orig = nil }
                         S.sent = nil
                         S.lastSend = nil
                         S.status = "world changed: reapplying"
@@ -465,6 +526,7 @@ end
                                 if S[key] ~= "" then applyStat(key) end
                             end
                         end
+                        if S.badge then applyBadge() end
                     end
                 end)
                 if not ok then S.status = tostring(err) end
@@ -474,6 +536,7 @@ end
 
         return {
             state = S, config = CFG, stop = stop, setEnabled = setEnabled, setInput = setInput, setStat = setStat,
+            setBadge = setBadge,
             commitEdit = commitEdit, cancelEdit = cancelEdit, keyInput = keyInput, clickRow = clickRow,
             isFailed = function(key) return Failed[key] == true end,
             isHeld = function(key) return Held[key] == true end,
@@ -484,7 +547,7 @@ end
         _G.RivalsSpoof = {
             owner = LOAD_TOKEN,
             state = SP.state, config = SP.config, stop = SP.stop, setEnabled = SP.setEnabled,
-            setInput = SP.setInput, setStat = SP.setStat,
+            setInput = SP.setInput, setStat = SP.setStat, setBadge = SP.setBadge,
         }
 
 
@@ -823,6 +886,89 @@ local function swapContents(a, b)
     return true
 end
 
+-- Content-aware swap verification. The child-vector holder (va / vb) only says where the
+-- child list lives, not what it holds: the engine rebuilds child containers while a session
+-- runs, so pointer-only checks used to "heal" a live swap by swapping it back to default
+-- geometry and recording that as applied. The kid addresses recorded at apply time are the
+-- proof of content: a template holds the skin's kids (ak) and the skin model holds the
+-- template's original kids (bk) only while the swap is really in place.
+local function listHasAll(list, want)
+    if not list or not want then return false end
+    if #want > #list then return false end
+    for i = 1, #want do
+        local v = want[i]
+        local hit = false
+        for j = 1, #list do
+            if list[j] == v then hit = true break end
+        end
+        if not hit then return false end
+    end
+    return true
+end
+
+local function listHasAny(list, want)
+    if not list or not want then return false end
+    for i = 1, #want do
+        local v = want[i]
+        for j = 1, #list do
+            if list[j] == v then return true end
+        end
+    end
+    return false
+end
+
+-- "swapped": template holds the skin's kids and the skin model holds the template's kids.
+-- "partial": one side still holds the other side's recorded kids, the other changed.
+-- "home":    content is back where it started (never applied, or reverted outside the script).
+-- "unknown": none of the recorded kids sit on either model any more.
+local function contentState(a, b, ak, bk)
+    if not okp(a) or not okp(b) or a == b or not ak or not bk or #ak == 0 or #bk == 0 then return "unknown" end
+    local ka, kb = kids(a), kids(b)
+    if not ka or not kb then return "unknown" end
+    local aSkin = listHasAll(ka, ak)
+    local bTemp = listHasAll(kb, bk)
+    if aSkin and bTemp then return "swapped" end
+    if aSkin or bTemp then return "partial" end
+    if listHasAll(ka, bk) or listHasAll(kb, ak) then return "home" end
+    return "unknown"
+end
+
+-- Undo one content swap. Returns true when the two models exchanged back, plus the state
+-- found. "home" needs no write; only a side still carrying the other side's kids is swapped.
+local function undoSwapContent(a, b, ak, bk)
+    local st = contentState(a, b, ak, bk)
+    if st == "swapped" or st == "partial" then
+        if swapContents(a, b) then return true, st end
+        return false, "refused"
+    end
+    return false, st
+end
+
+-- Shallow shape fingerprint (names, nesting, child order) kept with each applied pair so a
+-- rebuilt model holding default-looking geometry can be told apart from the real skin.
+local function contentSig(list, depth)
+    if not list then return "" end
+    depth = depth or 0
+    local parts = {}
+    for i = 1, #list do
+        local p = list[i]
+        local n = nameOf(p)
+        local sub = depth < 2 and kids(p) or nil
+        if sub and #sub > 0 then
+            parts[#parts + 1] = n .. "[" .. contentSig(sub, depth + 1) .. "]"
+        else
+            parts[#parts + 1] = n
+        end
+    end
+    local s = table.concat(parts, ",")
+    if #s > 512 then s = string.sub(s, 1, 512) end
+    return s
+end
+
+local function sameSet(x, y)
+    return x ~= nil and y ~= nil and #x == #y and listHasAll(x, y)
+end
+
 local function swapNames(a, b)
     if not okp(a) or not okp(b) or a == b then return false end
     local na, nb = rp(a + O.name), rp(b + O.name)
@@ -1018,7 +1164,13 @@ local function writeJournal()
         end
     end
     for _, ap in pairs(S.applied) do
-        if ap.a ~= 0 then
+        if ap.a ~= 0 and ap.ak and ap.bk and #ap.ak > 0 and #ap.bk > 0 then
+            local parts = { "S", string.format("%x", ap.a), string.format("%x", ap.b), string.format("%x", #ap.ak) }
+            for i = 1, #ap.ak do parts[#parts + 1] = string.format("%x", ap.ak[i]) end
+            parts[#parts + 1] = string.format("%x", #ap.bk)
+            for i = 1, #ap.bk do parts[#parts + 1] = string.format("%x", ap.bk[i]) end
+            lines[#lines + 1] = table.concat(parts, " ")
+        elseif ap.a ~= 0 then
             lines[#lines + 1] = string.format("C %x %x %x %x", ap.a, ap.b, ap.va, ap.vb)
         end
         for i = 1, #ap.names do
@@ -1077,6 +1229,20 @@ local function undoJournal()
         elseif kind == "C" and #p == 4 then
             if okp(p[1]) and okp(p[2]) and rp(p[1] + O.children) == p[4] and rp(p[2] + O.children) == p[3] then
                 if swapContents(p[1], p[2]) then undone += 1 end
+            end
+        elseif kind == "S" and #p >= 6 then
+            local a, b, na = p[1], p[2], p[3]
+            local nb = p[4 + na]
+            if okp(a) and okp(b) and na > 0 and nb and nb > 0 and #p == 4 + na + nb then
+                local ak, bk = {}, {}
+                for j = 1, na do ak[j] = p[3 + j] end
+                for j = 1, nb do bk[j] = p[4 + na + j] end
+                local did, how = undoSwapContent(a, b, ak, bk)
+                if did then
+                    undone += 1
+                elseif how == "refused" then
+                    log("earlier session swap could not be put back (%x / %x)", a, b)
+                end
             end
         elseif kind == "N" and #p == 4 then
             if okp(p[1]) and okp(p[2]) and rp(p[1] + O.name) == p[4] and rp(p[2] + O.name) == p[3] then
@@ -1434,7 +1600,8 @@ local function templates(weapon, skin)
     local base = findChild(S.root.weapons, weapon)
     local pick = findChild(findChild(S.root.viewmodels, si.folder), skin)
     local ap = S.applied[weapon]
-    if ap and ap.skin == skin and ap.a ~= 0 and rp(ap.a + O.children) == ap.vb then
+    if ap and ap.skin == skin and ap.a ~= 0 and ap.b ~= 0 and ap.ak and ap.bk
+        and contentState(ap.a, ap.b, ap.ak, ap.bk) == "swapped" then
         base = ap.b
         pick = ap.a
     end
@@ -1491,7 +1658,17 @@ function Core.restoreSwaps(weapon)
         S.applied[weapon] = nil
         return
     end
-    if ap.a ~= 0 and rp(ap.a + O.children) == ap.vb and rp(ap.b + O.children) == ap.va then
+    if ap.a ~= 0 and ap.b ~= 0 and ap.ak and ap.bk then
+        local st = contentState(ap.a, ap.b, ap.ak, ap.bk)
+        if st == "partial" or st == "unknown" then
+            log("%s: %s swap content changed outside the script (%s)", weapon, tostring(ap.skin), st)
+            S.partialRestore[weapon] = true
+        end
+        local did, how = undoSwapContent(ap.a, ap.b, ap.ak, ap.bk)
+        if how == "refused" then
+            log("%s: swap content could not be put back, dropping the record", weapon)
+        end
+    elseif ap.a ~= 0 and rp(ap.a + O.children) == ap.vb and rp(ap.b + O.children) == ap.va then
         swapContents(ap.a, ap.b)
     end
     for i = #ap.names, 1, -1 do
@@ -1516,6 +1693,8 @@ function Core.restoreAll()
     if worldGone() or not stillValid(S.root) then
         S.over = {}
         S.applied = {}
+        S.lastSwap = {}
+        S.partialRestore = {}
         S.retry = {}
         S.defRetry = {}
         S.defFails = {}
@@ -1556,7 +1735,9 @@ function Core.apply(weapon, skinName)
     end
 
     local cur = S.applied[weapon]
-    if cur and cur.skin == skinName and cur.base == base then return true end
+    if cur and cur.skin == skinName and cur.base == base then
+        if cur.a == 0 or (cur.ak and cur.bk and contentState(cur.a, cur.b, cur.ak, cur.bk) == "swapped") then return true end
+    end
 
     local kick = {}
     for w, ap in pairs(S.applied) do
@@ -1608,18 +1789,61 @@ function Core.apply(weapon, skinName)
 
     local va = rp(wep + O.children)
     local vb = rp(skin + O.children)
+    local ka0, kb0 = kids(wep), kids(skin)
     rec.qa = parentOf(wep)
     rec.qb = parentOf(skin)
+    if not ka0 or not kb0 or #ka0 == 0 or #kb0 == 0 then
+        undoNames(rec.names)
+        setStatus(false, "%s: the models have no parts to swap yet", skinName)
+        return false
+    end
     if not swapContents(wep, skin) then
         undoNames(rec.names)
         setStatus(false, "%s: the client refused the swap", skinName)
+        return false
+    end
+    local ak, bk = kids(wep), kids(skin)
+    if not ak or not bk or not listHasAll(ak, kb0) or not listHasAll(bk, ka0) then
+        -- The vectors did not end up holding each other's kids: put them back, record nothing.
+        swapContents(wep, skin)
+        undoNames(rec.names)
+        log("%s -> %s: swap verification failed", weapon, skinName)
+        setStatus(false, "%s: the swap did not stick, try again", skinName)
+        return false
+    end
+    -- Old self-heal trap: if the skin model is holding the template's previous kids,
+    -- swapping would put default geometry back on the template and record it as applied.
+    local last = S.lastSwap[weapon]
+    local bad = nil
+    if last and last.a == wep and last.b == skin then
+        if last.bk and sameSet(ak, last.bk) then
+            bad = "the template got its old content back"
+        elseif S.partialRestore[weapon] and last.tsig and last.ssig and last.tsig ~= last.ssig then
+            local sigAk = contentSig(ak)
+            if sigAk == last.tsig and sigAk ~= last.ssig then
+                bad = "the rebuilt model holds template geometry, not skin geometry"
+            end
+        end
+    end
+    if bad then
+        swapContents(wep, skin)
+        undoNames(rec.names)
+        S.unsafe[weapon] = true
+        log("%s -> %s: swap refused, %s", weapon, skinName, bad)
+        setStatus(false, "%s was not applied on %s (%s) - rejoin or pick again", skinName, weapon, bad)
         return false
     end
     rec.a = wep
     rec.b = skin
     rec.va = va
     rec.vb = vb
+    rec.ak = ak
+    rec.bk = bk
+    rec.tsig = contentSig(bk)
+    rec.ssig = contentSig(ak)
     S.applied[weapon] = rec
+    S.lastSwap[weapon] = { a = wep, b = skin, ak = ak, bk = bk, tsig = rec.tsig, ssig = rec.ssig }
+    S.partialRestore[weapon] = nil
     writeJournal()
 
     local effects = 0
@@ -1658,7 +1882,13 @@ function Core.checkSwaps()
     local stale = {}
     for w, ap in pairs(S.applied) do
         local what = nil
-        if ap.a ~= 0 and (rp(ap.a + O.children) ~= ap.vb or rp(ap.b + O.children) ~= ap.va) then what = "model" end
+        if ap.a ~= 0 then
+            if ap.a ~= 0 and ap.b ~= 0 and ap.ak and ap.bk then
+                if contentState(ap.a, ap.b, ap.ak, ap.bk) ~= "swapped" then what = "model" end
+            elseif rp(ap.a + O.children) ~= ap.vb or rp(ap.b + O.children) ~= ap.va then
+                what = "model"
+            end
+        end
         if not what then
             for i = 1, #ap.names do
                 local n = ap.names[i]
@@ -1844,6 +2074,8 @@ function Core.reset(why)
     S.cos.cache = {}
     S.cos.retry = {}
     S.applied = {}
+    S.lastSwap = {}
+    S.partialRestore = {}
     S.over = {}
     S.retry = {}
     S.defRetry = {}
@@ -1894,8 +2126,11 @@ function Cos.scan()
 end
 
 function Cos.inPlace(rec)
-    if rec.qa and parentOf(rec.a) ~= rec.qa then return false end
-    if rec.qb and parentOf(rec.b) ~= rec.qb then return false end
+    -- Finisher swaps touch only the module Name (a/b stay nil): guard the
+    -- parent checks on the ids actually recorded, otherwise restore silently
+    -- drops the record without swapping the names back.
+    if rec.a and rec.qa and parentOf(rec.a) ~= rec.qa then return false end
+    if rec.b and rec.qb and parentOf(rec.b) ~= rec.qb then return false end
     if rec.qma and rec.ma ~= 0 and parentOf(rec.ma) ~= rec.qma then return false end
     if rec.qmb and rec.mb ~= 0 and parentOf(rec.mb) ~= rec.qmb then return false end
     if rec.ka and (rp(rec.a + O.children) ~= rec.kb or rp(rec.b + O.children) ~= rec.ka) then return false end
@@ -2666,6 +2901,8 @@ end
 local function forgetWorld()
     S.over = {}
     S.applied = {}
+    S.lastSwap = {}
+    S.partialRestore = {}
     S.retry = {}
     S.defRetry = {}
     S.defFails = {}
@@ -3190,1909 +3427,2492 @@ function X.visibleSkins(sel, kind)
     return out
 end
 
--- Frost palette: midnight navy glass, glacier-blue borders, snow-white text,
--- sugar-plum selection and frosted ice-blue accent.
-local COL = {
-    black = Color3.fromRGB(2, 8, 18),
-    edge = Color3.fromRGB(72, 128, 184),
-    bg = Color3.fromRGB(12, 25, 46),
-    side = Color3.fromRGB(19, 38, 68),
-    box = Color3.fromRGB(8, 19, 38),
-    rowHover = Color3.fromRGB(30, 58, 96),
-    rowSel = Color3.fromRGB(38, 88, 146),
-    btn = Color3.fromRGB(28, 58, 98),
-    btnHover = Color3.fromRGB(46, 86, 136),
-    bright = Color3.fromRGB(248, 250, 255),
-    text = Color3.fromRGB(198, 220, 244),
-    dim = Color3.fromRGB(118, 152, 190),
-    accent = Color3.fromRGB(126, 210, 255),
-    warn = Color3.fromRGB(250, 206, 86),
-    bad = Color3.fromRGB(255, 107, 107),
-}
 
--- Frost accent palette: ice blue, gold, berry red, frost violet, northern pine.
-local ACCENTS = {
-    Color3.fromRGB(126, 210, 255),
-    Color3.fromRGB(250, 206, 86),
-    Color3.fromRGB(232, 70, 78),
-    Color3.fromRGB(182, 150, 255),
-    Color3.fromRGB(84, 196, 140),
-}
-S.accentIdx = 1
+-- ===== rivals skinchanger UI — Purrly Saviour full look on the green format (600x443) =====
+-- Green original geometry (600x443): title top-left, nav tabs across the top, flat
+-- category row, two list panes, one full-width pane for the other tabs, footer
+-- enabled/search/favs/restore/clear all, divider + 2-line status strip.
+-- Dressed exactly like Purrly's Saviour window: square corners everywhere, flat
+-- charcoal surface, 1px grey outlines, soft violet outer glow, title + full-width
+-- outlined tab strip + flat sub-tab row (active item in violet), fieldset group
+-- boxes with the group name sitting in the top border, 10x10 square checkboxes,
+-- dark flat fields, violet-tinted selection rows and solid-violet primary buttons.
+-- Crisp pixel font throughout (Drawing.Fonts.UI, 7px advance, Size 13, no outline).
+-- The Ranks tab drives the Rank Visualizer (getvexor.fyi offsets + local GUI visible byte).
+-- The installer runs as its own function so its locals do not count against the main chunk's
+-- 200-simultaneous-locals budget.
+local function __installUI()
+    local R
+    local TABS = { "skins", "charms", "finishers", "spoof", "ranks", "settings" }
+    local SKIN_CATS = { "All", "Rifles", "Marksman", "Shotguns", "Pistols", "Heavy", "Melee", "Utility" }
+    local TAB_SKINS, TAB_CHARMS, TAB_FINISHERS, TAB_SPOOF, TAB_RANKS, TAB_SETTINGS = 1, 2, 3, 4, 5, 6
+    local CONTROLS = { "Gamepad", "Touch", "VR", "MouseKeyboard" }
 
--- ===== Frost holiday theme data + builders =====
--- Everything holiday-related lives in one table to keep the chunk's local
--- register count under Luau's 200 limit (a flat pile of locals overflows it).
--- Fixed palette is kept distinct from ACCENTS so accent swatches never repaint
--- the snow, tree, lights or mascot.
-local XMAS = {
-    white = Color3.fromRGB(244, 248, 252),
-    whiteDk = Color3.fromRGB(174, 204, 236),
-    ice = Color3.fromRGB(140, 212, 255),
-    iceDk = Color3.fromRGB(86, 140, 192),
-    iceSoft = Color3.fromRGB(190, 228, 255),
-    red = Color3.fromRGB(228, 62, 68),
-    redDk = Color3.fromRGB(148, 32, 38),
-    gold = Color3.fromRGB(250, 206, 86),
-    goldSoft = Color3.fromRGB(255, 236, 170),
-    goldDim = Color3.fromRGB(196, 154, 62),
-    green = Color3.fromRGB(52, 150, 92),
-    pine = Color3.fromRGB(28, 92, 58),
-    violet = Color3.fromRGB(178, 150, 255),
-    twinkleOn = Color3.fromRGB(255, 248, 214),
-    twinkleOff = Color3.fromRGB(150, 190, 226),
-}
+    local WIN_W, WIN_H = 600, 443
+    local CHAR_W, FONT_SZ = 7, 13
+    local TITLE_Y = 7               -- title text y (glyphs +9..+16)
+    local TB_X, TB_Y, TB_W, TB_H = 6, 23, 588, 22  -- Purrly outlined tab strip
+    local CAT_Y = 50                -- Purrly flat sub-tab row (text y)
+    local PANE_Y, PANE_H = 72, 286  -- fieldset panes: group name sits in the top border
+    local LEFT_X, LEFT_W = 10, 190
+    local RIGHT_X, RIGHT_W = 208, 382
+    local FULL_X, FULL_W = 10, 580
+    local ROWS_TOP, ROW_STEP, ROW_H, N_ROWS = 97, 18.4, 18, 14
+    local FOOT_Y, BTN_H = 369, 21
+    local RIGHT_EDGE = 589
+    local DIVIDER_Y = 401
+    local STATUS_Y = 410
+    local SEARCH_X, SEARCH_W, SEARCH_H = 104, 190, 21
+    local FAVS_X, FAVS_W = 300, 44
+    local BOX_W = 140
+    local RANK_URL = "https://getvexor.fyi/offsets.json"
+    local RANK_DEFAULT_OFFSET = 837
 
--- Snow drift across the top edge: { x, width, height }, rounded mounds over a flat bar.
-XMAS.drift = {
-    { 0, 46, 7 }, { 40, 52, 9 }, { 86, 38, 6 }, { 140, 58, 8 },
-    { 192, 44, 6 }, { 242, 62, 10 }, { 298, 40, 7 }, { 360, 52, 8 },
-    { 414, 38, 6 }, { 470, 60, 9 }, { 526, 42, 7 }, { 580, 50, 8 },
-    { 636, 40, 6 }, { 680, 60, 9 },
-}
-
--- Icicles hanging from the drift: { x, segments } (each segment is 3 px tall, narrowing).
-XMAS.icicles = {
-    { 128, 2 }, { 170, 3 }, { 216, 1 }, { 262, 4 }, { 310, 2 },
-    { 352, 3 }, { 396, 1 }, { 440, 2 }, { 486, 4 }, { 530, 2 },
-    { 572, 1 }, { 616, 3 }, { 660, 2 }, { 704, 4 }, { 722, 2 },
-}
-
--- Falling snow: { x, y0, speed(px/s), size, wobble amplitude, wobble speed, phase }.
--- x stays inside the right panel (156..740) so snow never covers the sidebar.
-XMAS.flakes = {
-    { 514, 100, 26, 2, 4, 1.25, 5.71 },
-    { 244, 338, 18, 3, 5, 0.67, 0.06 },
-    { 320, 235, 35, 3, 10, 1.41, 2.54 },
-    { 247, 286, 27, 2, 9, 1.45, 0.73 },
-    { 280, 121, 34, 2, 8, 0.63, 0.39 },
-    { 429, 396, 25, 2, 9, 0.96, 5.96 },
-    { 638, 186, 24, 2, 5, 1.47, 5.41 },
-    { 296, 298, 17, 2, 10, 1.24, 6.22 },
-    { 328, 4, 26, 3, 6, 1.29, 0.45 },
-    { 227, 223, 20, 3, 5, 1.03, 5.86 },
-    { 467, 15, 34, 3, 4, 1.44, 4.54 },
-    { 292, 112, 14, 3, 10, 0.86, 6.22 },
-    { 544, 58, 30, 2, 7, 1.24, 3.36 },
-    { 325, 1, 22, 2, 9, 0.96, 3.28 },
-    { 423, 175, 23, 2, 10, 0.71, 3.61 },
-    { 595, 331, 20, 2, 9, 1.46, 2.55 },
-    { 366, 289, 21, 2, 5, 0.66, 1.57 },
-    { 617, 147, 35, 2, 5, 0.91, 1.85 },
-    { 536, 117, 14, 2, 9, 1.36, 3.36 },
-    { 633, 253, 25, 2, 7, 0.71, 3.57 },
-    { 174, 118, 26, 3, 9, 0.74, 1.77 },
-    { 202, 65, 23, 3, 4, 1.48, 3.66 },
-    { 332, 345, 21, 3, 7, 1.20, 0.83 },
-    { 687, 388, 19, 2, 4, 0.85, 2.11 },
-    { 677, 66, 21, 2, 8, 1.16, 4.27 },
-    { 224, 162, 26, 2, 4, 1.20, 4.92 },
-}
-
--- Twinkling cross-shaped sparkles: { cx, cy }.
-XMAS.glints = {
-    { 196, 12 }, { 330, 11 }, { 510, 12 }, { 610, 10 }, { 700, 12 },
-    { 80, 340 }, { 264, 300 }, { 560, 310 },
-}
-
--- Pixel-art snowman with top hat and scarf, standing on the top-left snow drift.
--- 26x28 grid, 4 px per cell (104x112 px). Base frame is run-length encoded into
--- ~133 Drawing squares. Twig arms are separate 1-cell overlays; wave hides
--- armDown and shows armUp, wink closes the right eye, puff snow puffs on jumps.
-XMAS.mascot = {
-    cell = 4,
-    x = 20,
-    y = -110,
-    period = 0.8,
-    colors = {
-        k = Color3.fromRGB(30, 34, 48),    -- hat black / eyes / mouth / buttons
-        h = Color3.fromRGB(76, 86, 112),   -- hat highlight
-        R = Color3.fromRGB(214, 58, 64),   -- scarf
-        r = Color3.fromRGB(144, 34, 42),   -- scarf shadow
-        O = Color3.fromRGB(250, 200, 84),  -- buckle / gold
-        G = Color3.fromRGB(56, 150, 92),   -- holly
-        W = Color3.fromRGB(247, 249, 252), -- snow white
-        w = Color3.fromRGB(208, 220, 240), -- scarf knit / trim shade
-        c = Color3.fromRGB(184, 206, 232), -- snow shade
-        P = Color3.fromRGB(240, 144, 156), -- blush
-        N = Color3.fromRGB(244, 140, 52),  -- carrot
-        n = Color3.fromRGB(196, 98, 36),   -- carrot shade
-        T = Color3.fromRGB(110, 82, 58),   -- twig
-    },
-    base = {
-        "........khhhhkkkkk........",
-        "........khhhkkkkkk........",
-        "........khhkkkkkkk........",
-        "........kkkkkkkkkk........",
-        "........GGROOORRRr........",
-        "....khhhhkkkkkkkkkkkkk....",
-        "....kkkkkkkkkkkkkkkkkh....",
-        ".....WWWWWWWWWWWWWWWc.....",
-        "....WWWWWWWWWWWWWWWWWc....",
-        "....WWWWhkWWWWWhkWWWWc....",
-        "....WWWWkkWWWWWkkWWWWc....",
-        "....WWPPWWWNNNNnWPPWWc....",
-        ".....WWkWkWnnkWkWWWWc.....",
-        "......WWWWWWWWWWWWWc......",
-        ".......WWWWWWWWWWWc.......",
-        ".....rRRWRRRWRRRWRRRr.....",
-        ".....rRRwRRRwRRRwRRRr.....",
-        "......WWWWWWWWWWWRRr......",
-        ".....WWWWWWhkWWWWRRrc.....",
-        "....WWWWWWWkkWWWWRRrWc....",
-        "....WWWWWWWWWWWWWRRrWc....",
-        "...WWWWWWWWhkWWWWRWRWWc...",
-        "...WWWWWWWWkkWWWWWWWWWc...",
-        "..WWWWWWWWWWWWWWWWWWWWc...",
-        "..WWWWWWWWWhkWWWWWWWWWWc..",
-        "...cWWWWWWWkkWWWWWWWWWc...",
-        "....cWWWWWWWWWWccccccc....",
-        "......WWWWWWWWWccWWW......",
-    },
-    -- Left twig arm is always visible.
-    armL = {
-        { 3, 19 }, { 2, 19 }, { 1, 18 }, { 1, 17 }, { 0, 17 }, { 1, 19 },
-    },
-    -- Right twig arm hanging down (idle frames).
-    armDown = {
-        { 22, 19 }, { 23, 19 }, { 24, 19 }, { 24, 20 }, { 25, 21 },
-    },
-    -- Right twig arm raised on wave frames.
-    armUp = {
-        { 22, 19 }, { 23, 18 }, { 23, 17 }, { 24, 16 }, { 24, 15 },
-        { 24, 14 }, { 24, 13 }, { 23, 13 }, { 25, 13 }, { 25, 15 },
-    },
-    -- Snow puffs kicked up at the feet on jump frames: { gridX, gridY }.
-    puff = {
-        { 1, 27 }, { 2, 26 }, { 23, 27 }, { 22, 26 },
-    },
-    -- Wink overlay: erase top row of the right eye (grid row 10, cols 16..17, 1-based).
-    wink = {
-        { 10, 16, 17, "W" },
-    },
-    frames = {
-        { wave = false, wink = false, bob = 0 },
-        { wave = true,  wink = false, bob = -4 },
-        { wave = false, wink = true,  bob = 0 },
-        { wave = true,  wink = false, bob = -4 },
-    },
-}
-
--- Pixel-art Christmas tree with snow-dusted tiers, ornaments and a gold star
--- that pulses in step with the frames.
--- 20x22 grid, 3 px per cell (60x66 px), centered in the sidebar (x=40),
--- bottom of the trunk lands at y=424.
-XMAS.tree = {
-    cell = 3,
-    x = 40,
-    y = 358,
-    colors = {
-        G = XMAS.green, g = XMAS.pine, W = XMAS.white, w = XMAS.whiteDk,
-        R = XMAS.red, O = XMAS.gold, I = XMAS.ice, V = XMAS.violet,
-        T = Color3.fromRGB(110, 72, 46), t = Color3.fromRGB(72, 46, 30),
-    },
-    grid = {
-        ".........OO.........",
-        ".......OOWWOO.......",
-        "........OOOO........",
-        ".........OO.........",
-        ".........WW.........",
-        "........WGGW........",
-        ".......wgROgw.......",
-        "........GGGG........",
-        "......WGGOGIGW......",
-        ".....wGGRGGGVGw.....",
-        "......gggggggg......",
-        "....WGGGGIGRGGGW....",
-        "...wGGGOGGGGGVGGw...",
-        "....ggggggRgOggg....",
-        "..WGGIGGGVGGGRGGOW..",
-        ".WGGGGGRGGGGIGGGGGW.",
-        "..wggOgggRggggVggw..",
-        ".WGRGGGIGGOGGGGRGOW.",
-        "...gggggggggggggg...",
-        ".........TT.........",
-        "........TTTT........",
-        "........tttt........",
-    },
-}
-
-local KEY_NAMES = {
-    [0x08] = "Backspace", [0x09] = "Tab", [0x0D] = "Enter", [0x10] = "Shift",
-    [0x11] = "Ctrl", [0x12] = "Alt", [0x13] = "Pause", [0x14] = "Caps Lock",
-    [0x1B] = "Escape", [0x20] = "Space", [0x21] = "Page Up", [0x22] = "Page Down",
-    [0x23] = "End", [0x24] = "Home", [0x25] = "Left", [0x26] = "Up",
-    [0x27] = "Right", [0x28] = "Down", [0x2C] = "PrtScrn", [0x2D] = "Insert",
-    [0x2E] = "Delete", [0x90] = "NumLock", [0x91] = "ScrLock",
-    [0xA0] = "LShift", [0xA1] = "RShift", [0xA2] = "LCtrl", [0xA3] = "RCtrl",
-    [0xA4] = "LAlt", [0xA5] = "RAlt",
-    [0xBA] = ";", [0xBB] = "=", [0xBC] = ",", [0xBD] = "-", [0xBE] = ".",
-    [0xBF] = "/", [0xC0] = "`", [0xDB] = "[", [0xDC] = "\\", [0xDD] = "]",
-    [0xDE] = "'",
-}
-
-local function keyName(vk)
-    local n = KEY_NAMES[vk]
-    if n then return n end
-    if vk >= 0x70 and vk <= 0x87 then return "F" .. (vk - 0x6F) end
-    if vk >= 0x60 and vk <= 0x69 then return "Num " .. (vk - 0x60) end
-    if vk >= 0x41 and vk <= 0x5A then return string.char(vk) end
-    if vk >= 0x30 and vk <= 0x39 then return string.char(vk) end
-    return string.format("Key 0x%02X", vk)
-end
-
--- Every key the capture pass polls while waiting for a new menu key.
-local CAPTURE_KEYS = { 0x1B }
-do
-    for vk = 0x30, 0x39 do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
-    for vk = 0x41, 0x5A do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
-    for vk = 0x60, 0x6F do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
-    for vk = 0x70, 0x87 do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
-    local extra = {
-        0x08, 0x09, 0x0D, 0x10, 0x11, 0x12, 0x13, 0x14, 0x20, 0x21, 0x22, 0x23,
-        0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E, 0x90, 0x91,
-        0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
-        0xC0, 0xDB, 0xDC, 0xDD, 0xDE,
+    -- Purrly Saviour palette: neutral charcoal + one violet accent family (no second colour).
+    local PAL = {
+        black = { 0, 0, 0 },
+        surface = { 22, 22, 26 },    -- window + pane fill
+        inset = { 15, 15, 18 },      -- tab strip / empty checkbox hole
+        panel = { 30, 30, 35 },      -- popup face
+        field = { 36, 36, 36 },      -- Saviour t36 input fill
+        btn = { 46, 46, 52 },
+        gray60 = { 60, 60, 60 },
+        gray75 = { 75, 75, 75 },
+        gray80 = { 80, 80, 80 },
+        hair = { 48, 48, 48 },
+        rowHover = { 40, 40, 48 },
+        t120 = { 118, 118, 126 },    -- idle nav tabs / sub-tabs
+        t150 = { 150, 150, 150 },
+        t160 = { 160, 160, 160 },
+        t220 = { 220, 220, 220 },
+        white = { 255, 255, 255 },
+        accent = { 168, 158, 240 },  -- Purrly soft lavender (secondary colour)
+        accentHi = { 222, 214, 255 }, -- pale whitish-lavender for active labels
+        accentBg = { 56, 52, 80 },   -- muted violet-grey selection tint
+        onAccent = { 16, 14, 28 },
+        glowW = { 246, 243, 255 },   -- halo near the edge: whitish lavender
+        glow = { 180, 168, 246 },    -- halo outer falloff: soft violet
+        warn = { 232, 178, 86 },
+        bad = { 240, 96, 112 },
     }
-    for i = 1, #extra do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = extra[i] end
-end
 
-local function saveUI()
-    pcall(writefile, CFG.dir .. "/ui.txt", string.format("%d %d %d %d 0 %d %d %d", UI.x, UI.y, S.accentIdx or 1, UI.open and 1 or 0, UI.sortApplied and 1 or 0, UI.rowsVis or CFG.rows, CFG.toggleKey))
-end
-
-local function loadUI()
-    if not isfile(CFG.dir .. "/ui.txt") then return nil end
-    local ok, text = pcall(readfile, CFG.dir .. "/ui.txt")
-    if not ok or type(text) ~= "string" then return nil end
-    local v = {}
-    for n in string.gmatch(text, "%-?%d+") do v[#v + 1] = tonumber(n) end
-    if #v < 2 then return nil end
-    local idx = math.clamp(v[3] or 1, 1, #ACCENTS)
-    S.accentIdx = idx
-    COL.accent = ACCENTS[idx]
-    if v[8] and v[8] > 0 and v[8] < 255 then CFG.toggleKey = math.floor(v[8]) end
-    return { x = v[1], y = v[2], sortApplied = v[6] == 1, rowsVis = math.clamp(v[7] or 14, CFG.rows, 22) }
-end
-
-local function setAccent(idx)
-    idx = math.clamp(idx, 1, #ACCENTS)
-    S.accentIdx = idx
-    COL.accent = ACCENTS[idx]
-    for i = 1, #UI.accentItems do
-        local it = UI.accentItems[i]
-        it.color = COL.accent
-        it.d.Color = COL.accent
-    end
-    S.uiDirty = true
-    saveUI()
-end
-
-local SIDE = 140
-local CX = SIDE + 10
-local WIN_W, WIN_H = 740, 432
-local STATUS_W = WIN_W - SIDE - 36
-local ROWS = CFG.rows
-local MAXROWS = 22
-local ROW_H = 18
-local BOX_Y = 56
-local LIST_Y = BOX_Y + 22
-local BOX_H = 22 + ROWS * ROW_H + 4
-local LEFT_X, LEFT_W = SIDE + 10, 190
-local RIGHT_X, RIGHT_W = SIDE + 10 + 190 + 8, 382
-local CHAR_W = 7
-
-local function mkSquare(rx, ry, w, h, color, z, corner)
-    local d = Drawing.new("Square")
-    d.Filled = true
-    d.Color = color
-    d.Size = Vector2.new(w, h)
-    d.Transparency = 1
-    d.ZIndex = z or 50
-    d.Visible = false
-    if corner then pcall(function() d.Corner = corner end) end
-    local it = { d = d, rx = rx, ry = ry, w = w, h = h, show = true, vis = false, color = color, placed = false, z = z or 50 }
-    UI.items[#UI.items + 1] = it
-    if color == COL.accent then UI.accentItems[#UI.accentItems + 1] = it end
-    return it
-end
-
-local function mkText(rx, ry, text, color)
-    local d = Drawing.new("Text")
-    d.Text = text
-    d.Size = 13
-    pcall(function() d.FontSize = 13 end)
-    d.Font = Drawing.Fonts and Drawing.Fonts.UI or 0
-    d.Color = color
-    d.Outline = false
-    d.Center = false
-    d.Transparency = 1
-    d.ZIndex = 56
-    d.Visible = false
-    local it = { d = d, rx = rx, ry = ry, show = true, vis = false, color = color, text = text, placed = false, z = 56 }
-    UI.items[#UI.items + 1] = it
-    if color == COL.accent then UI.accentItems[#UI.accentItems + 1] = it end
-    return it
-end
-
-local function setText(it, s)
-    if it.text ~= s then
-        it.text = s
-        it.d.Text = s
-    end
-end
-
-local function setColor(it, c)
-    if it.color ~= c then
-        it.color = c
-        it.d.Color = c
-    end
-end
-
-local function setShow(it, b)
-    it.show = b
-end
-
-local function updateKeyLabel()
-    if not UI.keyBtn then return end
-    if UI.capturing then
-        setText(UI.keyBtn.tx, "press key")
-        setColor(UI.keyBtn.tx, COL.accent)
-    else
-        setText(UI.keyBtn.tx, keyName(CFG.toggleKey))
-        setColor(UI.keyBtn.tx, UI.hover == UI.keyBtn and COL.bright or COL.text)
-    end
-end
-
-function XMAS.mkBoth(rx, ry, w, h, color, z, corner)
-    local it = mkSquare(rx, ry, w, h, color, z, corner)
-    it.both = true
-    return it
-end
-
--- Run-length encoder for pixel grids: one Drawing square per horizontal color run.
--- tag is used by animated sprites ("base" + overlays); out collects the items.
-function XMAS.addRuns(grid, x, y, cell, colors, z, tag, out)
-    for r = 1, #grid do
-        local line = grid[r]
-        local c = 1
-        while c <= #line do
-            local ch = string.sub(line, c, c)
-            if ch == "." then
-                c = c + 1
-            else
-                local c2 = c
-                while c2 + 1 <= #line and string.sub(line, c2 + 1, c2 + 1) == ch do c2 = c2 + 1 end
-                local it = XMAS.mkBoth(x + (c - 1) * cell, y + (r - 1) * cell, (c2 - c + 1) * cell, cell, colors[ch], z)
-                if tag then
-                    it.hTag = tag
-                    it._hRx = it.rx
-                    it._hRy = it.ry
-                    if tag ~= "base" then it.d.ZIndex = z + 1 end
-                end
-                if out then out[#out + 1] = it end
-                c = c2 + 1
-            end
-        end
-    end
-end
-
--- Pixel snowman mascot on the top-left drift, with separate twig arms for the wave.
--- Fairy-light colors: lit / dim pairs cycled along the left and right edges.
-XMAS.lightOn = { XMAS.red, XMAS.gold, XMAS.ice, XMAS.green, XMAS.violet }
-XMAS.lightOff = {
-    Color3.fromRGB(122, 34, 40), Color3.fromRGB(122, 98, 44),
-    Color3.fromRGB(64, 98, 122), Color3.fromRGB(30, 76, 48),
-    Color3.fromRGB(82, 68, 116),
-}
-
-function XMAS.buildMascot()
-    local M = XMAS.mascot
-    UI.mascot = { items = {}, frame = 0 }
-    local items = UI.mascot.items
-    XMAS.addRuns(M.base, M.x, M.y, M.cell, M.colors, 60, "base", items)
-    local function addCells(cells, tag, ch)
-        for i = 1, #cells do
-            local c = cells[i]
-            local it = XMAS.mkBoth(M.x + c[1] * M.cell, M.y + c[2] * M.cell, M.cell, M.cell, M.colors[ch], 61)
-            it.hTag = tag
-            it._hRx = it.rx
-            it._hRy = it.ry
-            it.d.ZIndex = 61
-            items[#items + 1] = it
-        end
-    end
-    addCells(M.armL, "armL", "T")
-    addCells(M.armDown, "armDown", "T")
-    addCells(M.armUp, "armUp", "T")
-    addCells(M.puff, "puff", "W")
-    -- Wink overlay rows: { gridRow, colFrom, colTo, colorChar } (1-based grid coords).
-    for i = 1, #M.wink do
-        local w = M.wink[i]
-        local it = XMAS.mkBoth(M.x + (w[2] - 1) * M.cell, M.y + (w[1] - 1) * M.cell, (w[3] - w[2] + 1) * M.cell, M.cell, M.colors[w[4]], 61)
-        it.hTag = "wink"
-        it._hRx = it.rx
-        it._hRy = it.ry
-        it.d.ZIndex = 61
-        items[#items + 1] = it
-    end
-end
-
--- Falling snow (with short trails), twinkling cross sparkles, and the
--- twinkle-list registry shared with fairy lights and garland beads.
-function XMAS.buildWeather()
-    UI.twinklers = {}
-    UI.flakes = {}
-    for i = 1, #XMAS.flakes do
-        local fl = XMAS.flakes[i]
-        local it = XMAS.mkBoth(fl[1], fl[2], fl[4], fl[4], i % 2 == 0 and XMAS.white or XMAS.whiteDk, 56)
-        it.flk = { x = fl[1], y0 = fl[2], speed = fl[3], amp = fl[5], wob = fl[6], ph = fl[7] }
-        it.trail = XMAS.mkBoth(fl[1], fl[2] - 7, fl[4], 5, XMAS.whiteDk, 53)
-        UI.flakes[#UI.flakes + 1] = it
-    end
-    UI.twinkles = {}
-    for i = 1, #XMAS.glints do
-        local g = XMAS.glints[i]
-        local h = XMAS.mkBoth(g[1] - 5, g[2] - 1, 10, 2, XMAS.twinkleOn, 64)
-        local v = XMAS.mkBoth(g[1] - 1, g[2] - 5, 2, 10, XMAS.twinkleOn, 64)
-        UI.twinkles[#UI.twinkles + 1] = { h = h, v = v, gx = g[1], gy = g[2], g = i - 1, phase = -1 }
-    end
-end
-
--- Greeting, hanging fairy lights down both edges, and a gold bead garland.
-function XMAS.populateFestive()
-    local greeting = mkText(16, 332, "let it snow", COL.accent)
-    greeting.both = true
-    local tw = UI.twinklers
-    for i = 0, 6 do
-        local c = i % 5 + 1
-        local y = 44 + i * 52
-        local l = XMAS.mkBoth(5, y, 4, 4, XMAS.lightOn[c], 64)
-        l.tw = { on = XMAS.lightOn[c], off = XMAS.lightOff[c], phase = i % 2 }
-        tw[#tw + 1] = l
-        local r = XMAS.mkBoth(WIN_W - 9, y + 26, 4, 4, XMAS.lightOn[(c % 5) + 1], 64)
-        r.tw = { on = XMAS.lightOn[(c % 5) + 1], off = XMAS.lightOff[(c % 5) + 1], phase = (i + 1) % 2 }
-        tw[#tw + 1] = r
-    end
-    for i = 0, 8 do
-        local b = XMAS.mkBoth(170 + i * 66, 5, 6, 3, XMAS.gold, 64, 2)
-        b.tw = { on = XMAS.gold, off = XMAS.goldDim, phase = i % 2 }
-        tw[#tw + 1] = b
-    end
-end
-
-function XMAS.buildTheme()
-    -- Snow drift hugging the top edge: flat snow bar, rounded mounds.
-    XMAS.mkBoth(0, 0, WIN_W, 4, XMAS.ice, 62)
-    for i = 1, #XMAS.drift do
-        local d = XMAS.drift[i]
-        XMAS.mkBoth(d[1], 0, d[2], math.max(4, d[3] - 1), XMAS.white, 63, 4)
-    end
-    -- Icicles hanging below the drift, tapering from 3 px to 1 px.
-    for i = 1, #XMAS.icicles do
-        local ic = XMAS.icicles[i]
-        local x, segs = ic[1], ic[2]
-        XMAS.mkBoth(x, 4, 4, 3, XMAS.ice, 62)
-        if segs >= 2 then XMAS.mkBoth(x + 1, 7, 2, 3, XMAS.ice, 62) end
-        if segs >= 3 then XMAS.mkBoth(x + 1, 10, 2, 2, XMAS.white, 62) end
-        if segs >= 4 then XMAS.mkBoth(x + 2, 12, 1, 2, XMAS.white, 62) end
-    end
-    -- Pixel Christmas tree + pulsing star flare layered over its gold star.
-    local T = XMAS.tree
-    XMAS.addRuns(T.grid, T.x, T.y, T.cell, T.colors, 54, nil, nil)
-    UI.starV = XMAS.mkBoth(T.x + 9.5 * T.cell, T.y - 5, T.cell, 13, XMAS.goldSoft, 55)
-    UI.starH = XMAS.mkBoth(T.x + 5.5 * T.cell, T.y + 1.5 * T.cell, 13, T.cell, XMAS.goldSoft, 55)
-    XMAS.buildWeather()
-end
-
-function XMAS.applyFrame(idx)
-    local s = UI.mascot
-    if not s then return end
-    local f = XMAS.mascot.frames[idx]
-    if not f then return end
-    s.frame = idx
-    for i = 1, #s.items do
-        local it = s.items[i]
-        local tag = it.hTag
-        it.show = tag == "base"
-            or tag == "armL"
-            or (tag == "wink" and f.wink)
-            or (tag == "puff" and f.bob < 0)
-            or (tag == "armDown" and not f.wave)
-            or (tag == "armUp" and f.wave)
-        local ry = it._hRy
-        if tag ~= "puff" then ry = ry + (f.bob or 0) end
-        if it.ry ~= ry then
-            it.ry = ry
-            it.placed = false
-        end
-    end
-end
-
--- Called every frame while the UI is open: snow drifts down the right panel with
--- short trails, sparkles pulse in 4 phases, fairy lights/beads twinkle, star flares.
-function XMAS.applyWeather(frameIdx, t)
-    local tw = UI.twinklers
-    if tw then
-        local phaseOn = frameIdx % 2 == 0
-        for i = 1, #tw do
-            local it = tw[i]
-            local d = it.tw
-            if d then
-                local on = phaseOn ~= (d.phase == 1)
-                setColor(it, on and d.on or d.off)
-            end
-        end
-    end
-    if UI.starV then
-        local full = frameIdx % 2 == 0
-        setShow(UI.starV, full)
-        setShow(UI.starH, full)
-        if full then setColor(UI.starV, XMAS.goldSoft) setColor(UI.starH, XMAS.gold) end
-    end
-    local flakes = UI.flakes
-    if flakes then
-        local span = WIN_H - 22
-        for i = 1, #flakes do
-            local it = flakes[i]
-            local f = it.flk
-            local y = 8 + (f.y0 + f.speed * t) % span
-            local x = f.x + math.sin(t * f.wob + f.ph) * f.amp
-            if math.abs(x - it.rx) > 0.01 or math.abs(y - it.ry) > 0.01 then
-                it.rx = x
-                it.ry = y
-                it.placed = false
-            end
-            local tr = it.trail
-            if tr then
-                local tx, ty = x, y - (it.h + 4)
-                if math.abs(tx - tr.rx) > 0.01 or math.abs(ty - tr.ry) > 0.01 then
-                    tr.rx = tx
-                    tr.ry = ty
-                    tr.placed = false
-                end
-                tr.show = y > 22
-            end
-        end
-    end
-    local twk = UI.twinkles
-    if twk then
-        for i = 1, #twk do
-            local g = twk[i]
-            local phase = (frameIdx + g.g) % 4
-            if g.phase ~= phase then
-                g.phase = phase
-                local full = phase == 2
-                local a, len = full and 3 or 2, full and 11 or 6
-                g.h.show = phase ~= 0
-                g.v.show = phase ~= 0
-                if phase ~= 0 then
-                    g.h.w, g.h.h = len, a
-                    g.h.d.Size = Vector2.new(len, a)
-                    g.h.rx, g.h.ry = g.gx - len / 2, g.gy - a / 2
-                    g.v.w, g.v.h = a, len
-                    g.v.d.Size = Vector2.new(a, len)
-                    g.v.rx, g.v.ry = g.gx - a / 2, g.gy - len / 2
-                    g.h.placed, g.v.placed = false, false
-                end
-            end
-        end
-    end
-end
-
-local function setRight(it, right, s)
-    setText(it, s)
-    local rx = right - #s * CHAR_W
-    if it.rx ~= rx then
-        it.rx = rx
-        it.placed = false
-    end
-end
-
-local function fit(s, px)
-    local n = math.floor(px / CHAR_W)
-    if #s <= n then return s end
-    return string.sub(s, 1, math.max(1, n - 2)) .. ".."
-end
-
-local function textButton(rx, ry, label, fn)
-    local b = { rx = rx - 5, ry = ry - 4, w = #label * CHAR_W + 10, h = 21, fn = fn, on = true, label = label }
-    b.tx = mkText(rx, ry, label, COL.dim)
-    UI.buttons[#UI.buttons + 1] = b
-    return b
-end
-
-local function boxButton(rx, ry, label, fn)
-    local w = #label * CHAR_W + 20
-    local b = { rx = rx, ry = ry, w = w, h = 20, fn = fn, on = true, boxed = true }
-    b.edge = mkSquare(rx, ry, w, 20, COL.edge, 52, 6)
-    b.sq = mkSquare(rx + 1, ry + 1, w - 2, 18, COL.btn, 53, 5)
-    b.tx = mkText(rx + 10, ry + 3, label, COL.text)
-    UI.buttons[#UI.buttons + 1] = b
-    return b
-end
-
-local function makeRow(x, w, i, fn, starFn, kind)
-    local y = LIST_Y + (i - 1) * ROW_H
-    local tx0 = starFn and 22 or 10
-    local b = { rx = x + 1, ry = y, w = w - 2, h = ROW_H, fn = fn, on = false, right = x + w - 10, textW = w - 10 - tx0, rowKind = kind, fullName = nil }
-    b.sq = mkSquare(x + 1, y, w - 2, ROW_H, COL.rowHover, 53, 4)
-    b.bar = mkSquare(x + 1, y + 3, 2, ROW_H - 6, COL.accent, 54, 1)
-    b.tx = mkText(x + tx0, y + 2, "", COL.text)
-    b.mark = mkText(x + w - 40, y + 2, "", COL.dim)
-    if starFn then
-        b.star = mkText(x + 8, y + 2, "*", COL.dim)
-        b.starBtn = { rx = x + 1, ry = y, w = 18, h = ROW_H, fn = starFn, on = false }
-        UI.buttons[#UI.buttons + 1] = b.starBtn
-    end
-    UI.buttons[#UI.buttons + 1] = b
-    return b
-end
-
-local function makeBox(x, w)
-    local edge = mkSquare(x, BOX_Y, w, BOX_H, COL.edge, 51, 6)
-    local bg = mkSquare(x + 1, BOX_Y + 1, w - 2, BOX_H - 2, COL.box, 52, 5)
-    local line = mkSquare(x + 1, BOX_Y + 19, w - 2, 1, COL.edge, 53)
-    return { edge = edge, bg = bg, line = line, w = w }
-end
-
-local function applyResize()
-    -- The sidebar now carries a key button, greeting and the candy cane down to y~413,
-    -- so the window cannot shrink below the default row count without clipping them.
-    UI.rowsVis = math.clamp(UI.rowsVis or CFG.rows, CFG.rows, MAXROWS)
-    local boxH = 22 + UI.rowsVis * ROW_H + 4
-    local by = BOX_Y + boxH + 10
-    local baseBy = UI.by0 or by
-    local delta = by - baseBy
-    for i = 1, #UI.bottomItems do
-        local it = UI.bottomItems[i]
-        local ny = (it._baseRy or it.ry) + delta
-        if it.ry ~= ny then
-            it.ry = ny
-            it.placed = false
-        end
-    end
-    for i = 1, #UI.bottomBtns do
-        local b = UI.bottomBtns[i]
-        b.ry = (b._baseRy or b.ry) + delta
-    end
-    for _, box in ipairs({ UI.lbox, UI.rbox }) do
-        if box then
-            box.edge.h = boxH
-            box.edge.d.Size = Vector2.new(box.w, boxH)
-            box.bg.h = boxH - 2
-            box.bg.d.Size = Vector2.new(box.w - 2, boxH - 2)
-        end
-    end
-    local winH = by + 92
-    UI.winH = winH
-    if UI.winBlack then
-        UI.winBlack.h = winH
-        UI.winBlack.d.Size = Vector2.new(WIN_W, winH)
-        UI.winEdge.h = winH - 2
-        UI.winEdge.d.Size = Vector2.new(WIN_W - 2, winH - 2)
-        UI.winBg.h = winH - 4
-        UI.winBg.d.Size = Vector2.new(WIN_W - 4, winH - 4)
-        UI.winSide.h = winH - 4
-        UI.winSide.d.Size = Vector2.new(SIDE - 2, winH - 4)
-        UI.winDiv.h = winH - 20
-        UI.winDiv.d.Size = Vector2.new(1, winH - 20)
-    end
-    local listH = UI.rowsVis * ROW_H
-    for _, tr in ipairs({ UI.wTrack, UI.sTrack }) do
-        if tr and tr.h ~= listH then
-            tr.h = listH
-            tr.d.Size = Vector2.new(tr.w, listH)
-        end
-    end
-    if UI.rsz then
-        UI.rsz.rx, UI.rsz.ry = WIN_W - 14, winH - 14
-        UI.rsz.placed = false
-        UI.rszIn.rx, UI.rszIn.ry = WIN_W - 11, winH - 11
-        UI.rszIn.placed = false
-        UI.rszBtn.rx, UI.rszBtn.ry = WIN_W - 14, winH - 14
-        setColor(UI.rsz, UI.hover == UI.rszBtn and COL.accent or COL.edge)
-    end
-    S.uiDirty = true
-end
-
--- ===== Spoof tab: rows inside the skin changer window =====
-local SPOOF_W = WIN_W - SIDE - 20
-local SP_ROW_H = 28
-local SP_TOP = BOX_Y + 24
-local SP_LABELS = { "Input (sent to server)", "Enabled", "Level (local only)", "Streak (local only)" }
-
-local function both(it)
-    it.both = true
-    return it
-end
-
-local function buildSpoofUI()
-    local first = #UI.items + 1
-    UI.spBox = makeBox(LEFT_X, SPOOF_W)
-    UI.spHead = mkText(LEFT_X + 4, BOX_Y + 4, "spoof  -  SetControls + local stats", COL.accent)
-    UI.spRows = {}
-    for i = 1, #SP_LABELS do
-        local y = SP_TOP + (i - 1) * SP_ROW_H
-        local b = { rx = LEFT_X + 1, ry = y, w = SPOOF_W - 2, h = SP_ROW_H - 2, fn = function() end, on = true, isSpoof = true, idx = i }
-        b.sq = mkSquare(LEFT_X + 1, y, SPOOF_W - 2, SP_ROW_H - 2, COL.rowHover, 53, 4)
-        b.tx = mkText(LEFT_X + 10, y + 6, SP_LABELS[i], COL.text)
-        b.vt = mkText(LEFT_X + 225, y + 6, "", COL.bright)
-        setShow(b.sq, false)
-        UI.buttons[#UI.buttons + 1] = b
-        UI.spRows[i] = b
-    end
-    UI.spNote = mkText(LEFT_X + 4, SP_TOP + #SP_LABELS * SP_ROW_H + 8, "", COL.dim)
-    for i = first, #UI.items do UI.items[i].spoofOnly = true end
-end
-
-local function buildUI()
-    UI.cat = "All"
-    UI.wsel = nil
-    UI.wpage = 1
-    UI.spage = 1
-    UI.wlist = {}
-    UI.slist = {}
-    UI.moved = true
-    UI.hover = nil
-    UI.boxed = {}
-
-    local saved = loadUI()
-    if saved then
-        UI.sortApplied = saved.sortApplied == true
-        UI.rowsVis = saved.rowsVis or CFG.rows
-    end
-
-    UI.winBlack = both(mkSquare(0, 0, WIN_W, WIN_H, COL.black, 48, 8))
-    UI.winEdge = both(mkSquare(1, 1, WIN_W - 2, WIN_H - 2, COL.edge, 49, 7))
-    UI.winBg = both(mkSquare(2, 2, WIN_W - 4, WIN_H - 4, COL.bg, 50, 6))
-    UI.winSide = both(mkSquare(2, 2, SIDE - 2, WIN_H - 4, COL.side, 51, 6))
-    UI.winDiv = both(mkSquare(SIDE, 10, 1, WIN_H - 20, COL.edge, 52))
+    R = {
+        spool = {}, tpool = {}, smade = 0, tmade = 0,       -- Drawing pools (Square / Text)
+        sn = 0, tn = 0, sframe = 0, tframe = 0,             -- cursors + frame stamps
+        alpha = 0, tab = TAB_SKINS, scat = 1,
+        keys = {}, inputsById = {},
+        curCombo = nil, popup = nil, popupPick = nil,
+        focusInput = nil, focusCursor = 0,
+        capAt = 0, capturing = false, now = 0,
+        mx = 0, my = 0, down = false, down2 = false, clicked = false, clicked2 = false,
+        viewW = 1920, viewH = 1080,
+        wpage = 1, spage = 1, wpages = 1, spages = 1,
+        lrows = {}, rrows = {}, str = { status = {} },
+        menuYOff = 8, pendingToggle = false,
+        rel = false, ox = 0, oy = 0, gA = 1,
+    }
+    R.rank = {
+        enabled = false, offset = RANK_DEFAULT_OFFSET, offsetSrc = "default", fetching = false,
+        fetchedAt = 0, fetchErr = nil, tried = false, inDuel = false, seen = 0, written = 0,
+        steps = 0, lastAt = 0, lastErr = nil,
+    }
+    UI.rowsVis = N_ROWS
     UI.winH = WIN_H
+    UI.capturing = false
+    UI.hover = nil
 
-    both(mkText(16, 14, "rivals", COL.bright))
-    both(mkText(16, 30, "skinchanger", COL.accent))
-    both(mkText(16, 52, "menu", COL.dim))
+    -- Purrly halo gradient: whitish lavender near the frame, softening out to pale violet.
+    function R.glow(f)
+        local w, g = PAL.glowW, PAL.glow
+        local m = f * f
+        return {
+            math.floor(w[1] + (g[1] - w[1]) * m + 0.5),
+            math.floor(w[2] + (g[2] - w[2]) * m + 0.5),
+            math.floor(w[3] + (g[3] - w[3]) * m + 0.5),
+        }
+    end
 
-    UI.modes = {}
-    local modes = { { "skins", "All" }, { "charms", "Charms" }, { "finishers", "Finishers" }, { "spoof", "Spoof" } }
-    for i = 1, #modes do
-        local label, cat = modes[i][1], modes[i][2]
-        local ry = 64 + (i - 1) * 24
-        local b = { rx = 6, ry = ry, w = SIDE - 12, h = 24, on = true, label = label, cat = cat, shared = true }
-        b.fn = function()
-            local wasSpoof = UI.cat == "Spoof"
-            if wasSpoof and cat ~= "Spoof" and SP then SP.commitEdit() end
-            local before = uiKind()
-            UI.cat = cat
-            if cat == "Spoof" then
-                X.focus = false
-                UI.scrollDrag = nil
-            end
-            if not wasSpoof and cat ~= "Spoof" and uiKind() ~= before then
-                UI.wsel = nil
-                UI.pickFirst = true
-            end
-            S.uiDirty = true
+    -- ════════════════════════════════════════════════════════════════════════
+    -- DRAWING PRIMITIVES (pooled; items not redrawn this frame are hidden once)
+    -- All coordinates are window-local while R.rel is true, screen coordinates otherwise.
+    -- ════════════════════════════════════════════════════════════════════════
+    local function nextSquare()
+        R.sn += 1
+        local it = R.spool[R.sn]
+        if not it then
+            local d = Drawing.new("Square")
+            d.Filled = true
+            d.ZIndex = 60
+            d.Visible = false
+            UI.items[#UI.items + 1] = { d = d } -- finalize() removes every pooled object on stop
+            it = { d = d, page = 0, vis = false, x = false, y = false, w = false, h = false,
+                   col = nil, a = -1, z = -1, mode = 0, th = -1, corner = 0 }
+            R.spool[R.sn] = it
+            if R.sn > R.smade then R.smade = R.sn end
         end
-        b.sq = mkSquare(6, ry, SIDE - 12, 24, COL.rowSel, 53, 5)
-        b.line = mkSquare(6, ry + 4, 3, 16, COL.accent, 54, 1)
-        b.tx = mkText(20, ry + 5, label, COL.dim)
-        b.sq.both, b.line.both, b.tx.both = true, true, true
-        UI.buttons[#UI.buttons + 1] = b
-        UI.modes[#UI.modes + 1] = b
+        it.page = R.sframe
+        return it
     end
 
-    mkText(16, 172, "accent", COL.dim)
-    UI.swatches = {}
-    for i = 1, #ACCENTS do
-        local sx = 16 + ((i - 1) % 3) * 28
-        local sy = 190 + math.floor((i - 1) / 3) * 22
-        local idx = i
-        local b = { rx = sx, ry = sy, w = 22, h = 16, on = true, fn = function() setAccent(idx) end }
-        b.sq = mkSquare(sx, sy, 22, 16, ACCENTS[i], 53, 4)
-        if ACCENTS[i] == COL.accent then UI.accentItems[#UI.accentItems] = nil end
-        UI.buttons[#UI.buttons + 1] = b
-        UI.swatches[i] = b
+    local function nextText()
+        R.tn += 1
+        local it = R.tpool[R.tn]
+        if not it then
+            local d = Drawing.new("Text")
+            d.Text = ""
+            d.Font = Drawing.Fonts and Drawing.Fonts.UI or 0
+            d.Center = false
+            d.Outline = false
+            d.Transparency = 1
+            d.ZIndex = 63
+            d.Size = FONT_SZ
+            d.Visible = false
+            UI.items[#UI.items + 1] = { d = d } -- finalize() removes every pooled object on stop
+            it = { d = d, page = 0, vis = false, x = false, y = false, col = nil, a = -1, z = -1, txt = nil }
+            R.tpool[R.tn] = it
+            if R.tn > R.tmade then R.tmade = R.tn end
+        end
+        it.page = R.tframe
+        return it
     end
 
-    UI.sortBtn = textButton(16, 246, "applied 1st", function()
-        UI.sortApplied = not UI.sortApplied
-        UI.wpage = 1
-        S.uiDirty = true
-        saveUI()
-    end)
-
-    -- Menu key rebind: click, then press any key. Escape cancels.
-    both(mkText(16, 280, "menu key", COL.dim))
-    UI.keyBtn = { rx = 14, ry = 296, w = 86, h = 22, on = true, shared = true }
-    UI.keyBtn.fn = function()
-        if SP then SP.cancelEdit() end
-        UI.capturing = true
-        UI.captureAt = os.clock() + 0.2
-        X.focus = false
-        S.uiDirty = true
-        updateKeyLabel()
-    end
-    UI.keyBtn.edge = both(mkSquare(14, 296, 86, 22, COL.edge, 52, 6))
-    UI.keyBtn.sq = both(mkSquare(15, 297, 84, 20, COL.btn, 53, 5))
-    UI.keyBtn.tx = both(mkText(24, 300, keyName(CFG.toggleKey), COL.text))
-    UI.buttons[#UI.buttons + 1] = UI.keyBtn
-    UI.filters = {}
-    local fx = CX
-    for i = 1, 8 do
-        local name = CATEGORIES[i]
-        local label = string.lower(name)
-        local b = textButton(fx, 36, label, function()
-            if UI.cat ~= name then
-                UI.cat = name
-                UI.pickFirst = true
+    local function flushPools()
+        for i = 1, R.smade do
+            local it = R.spool[i]
+            if it.page ~= R.sframe and it.vis then
+                it.vis = false
+                it.d.Visible = false
             end
-            S.uiDirty = true
-        end)
-        b.name = name
-        UI.filters[i] = b
-        fx += #label * CHAR_W + 14
-    end
-    UI.hint = mkText(CX, 36, "", COL.dim)
-
-    UI.lbox = makeBox(LEFT_X, LEFT_W)
-    UI.rbox = makeBox(RIGHT_X, RIGHT_W)
-    UI.leftHead = mkText(LEFT_X + 10, BOX_Y + 4, "weapon", COL.dim)
-    UI.rightHead = mkText(RIGHT_X + 10, BOX_Y + 4, "", COL.dim)
-
-    local function pager(x, w, key)
-        local right = x + w - 10
-        local p = {}
-        p.next = textButton(right - CHAR_W, BOX_Y + 4, ">", function()
-            local list = key == "w" and UI.wlist or UI.slist
-            local page = key == "w" and UI.wpage or UI.spage
-            if page * UI.rowsVis >= #list then return end
-            if key == "w" then
-                UI.wpage += 1
-            else
-                UI.spage += 1
+        end
+        for i = 1, R.tmade do
+            local it = R.tpool[i]
+            if it.page ~= R.tframe and it.vis then
+                it.vis = false
+                it.d.Visible = false
             end
-            S.uiDirty = true
-        end)
-        p.text = mkText(right - 7 * CHAR_W, BOX_Y + 4, "1/1", COL.dim)
-        p.textRight = right - 2 * CHAR_W - 4
-        p.prev = textButton(right - 9 * CHAR_W - 4, BOX_Y + 4, "<", function()
-            local page = key == "w" and UI.wpage or UI.spage
-            if page <= 1 then return end
-            if key == "w" then
-                UI.wpage -= 1
-            else
-                UI.spage -= 1
-            end
-            S.uiDirty = true
-        end)
-        return p
-    end
-    UI.wpager = pager(LEFT_X, LEFT_W, "w")
-    UI.spager = pager(RIGHT_X, RIGHT_W, "s")
-
-    local listH = UI.rowsVis * ROW_H
-    UI.wTrack = mkSquare(LEFT_X + LEFT_W - 7, LIST_Y, 5, listH, COL.edge, 54, 2)
-    UI.wThumb = mkSquare(LEFT_X + LEFT_W - 7, LIST_Y, 5, 20, COL.dim, 55, 2)
-    UI.sTrack = mkSquare(RIGHT_X + RIGHT_W - 7, LIST_Y, 5, listH, COL.edge, 54, 2)
-    UI.sThumb = mkSquare(RIGHT_X + RIGHT_W - 7, LIST_Y, 5, 20, COL.dim, 55, 2)
-
-    UI.closeBtn = textButton(WIN_W - 26, 8, "x", function()
-        UI.open = false
-        X.focus = false
-        S.uiDirty = true
-        saveUI()
-    end)
-    UI.closeBtn.shared = true
-    UI.closeBtn.tx.both = true
-    UI.wrows = {}
-    UI.srows = {}
-    for i = 1, MAXROWS do
-        UI.wrows[i] = makeRow(LEFT_X, LEFT_W, i, function()
-            local idx = (UI.wpage - 1) * UI.rowsVis + i
-            local w = UI.wlist[idx]
-            if w then
-                UI.wsel = w
-                UI.kbWpn = idx
-                UI.kbShow = false
-                UI.kbFocus = "skin"
-                UI.kbSkin = 1
-                UI.spage = 1
-                S.uiDirty = true
-            end
-        end, nil, "w")
-        UI.srows[i] = makeRow(RIGHT_X, RIGHT_W, i, function()
-            local idx = (UI.spage - 1) * UI.rowsVis + i
-            local s = UI.slist[idx]
-            if s and UI.wsel then
-                if s ~= "(default)" and (iskeypressed(0x10) == true or iskeypressed(0xA0) == true or iskeypressed(0xA1) == true) then
-                    pcall(setclipboard, s)
-                    setStatus(true, "copied: %s", s)
-                    return
-                end
-                UI.kbSkin = idx
-                UI.kbShow = false
-                UI.kbFocus = "skin"
-                choose(UI.wsel, s, false)
-            end
-        end, function()
-            X.toggleFav(UI.slist[(UI.spage - 1) * UI.rowsVis + i])
-        end, "s")
-    end
-
-    local by = BOX_Y + BOX_H + 10
-    UI.by0 = by
-    local function regBot(it)
-        if it then
-            it._baseRy = it.ry
-            UI.bottomItems[#UI.bottomItems + 1] = it
         end
     end
-    local function regBotBtn(b)
-        if b then
-            b._baseRy = b.ry
-            UI.bottomBtns[#UI.bottomBtns + 1] = b
-            regBot(b.edge)
-            regBot(b.sq)
-            regBot(b.tx)
+
+    -- Filled rect; a = 1 opaque (Matcha Drawing.Transparency scales like alpha here)
+    function R.rect(x, y, w, h, c, a, z, corner)
+        if R.rel then x += R.ox y += R.oy end
+        a = (a or 1) * R.gA
+        local it = nextSquare()
+        if it.mode ~= 1 then it.mode = 1 it.d.Filled = true end
+        if it.x ~= x or it.y ~= y then it.x, it.y = x, y it.d.Position = Vector2.new(x, y) end
+        if it.w ~= w or it.h ~= h then it.w, it.h = w, h it.d.Size = Vector2.new(w, h) end
+        local col = Color3.fromRGB(c[1], c[2], c[3])
+        if it.col ~= col then it.col = col it.d.Color = col end
+        if it.a ~= a then it.a = a it.d.Transparency = a end
+        z = z or 60
+        if it.z ~= z then it.z = z it.d.ZIndex = z end
+        corner = corner or 0
+        if it.corner ~= corner then
+            it.corner = corner
+            pcall(function() it.d.Corner = corner end)
         end
+        if not it.vis then it.vis = true it.d.Visible = true end
+        return it
     end
-    UI.enable = { rx = CX, ry = by, w = 11 + 8 + 7 * CHAR_W, h = 20, on = true, fn = function()
-        S.enabled = not S.enabled
-        S.uiDirty = true
-    end }
-    regBot(mkSquare(CX, by + 4, 11, 11, COL.edge, 52, 3))
-    regBot(mkSquare(CX + 1, by + 5, 9, 9, COL.box, 53, 2))
-    UI.enable.fill = mkSquare(CX + 2, by + 6, 7, 7, COL.accent, 54, 2)
-    regBot(UI.enable.fill)
-    UI.enable.tx = mkText(CX + 11 + 8, by + 3, "enabled", COL.text)
-    regBot(UI.enable.tx)
-    regBotBtn(UI.enable)
-    UI.buttons[#UI.buttons + 1] = UI.enable
 
-    local sx = CX + 14 + 8 + 7 * CHAR_W + 16
-    UI.search = { rx = sx, ry = by, w = 190, h = 20, on = true, fn = function()
-        X.focus = true
-        S.uiDirty = true
-    end }
-    UI.searchEdge = mkSquare(sx, by, 190, 20, COL.edge, 52, 6)
-    regBot(UI.searchEdge)
-    regBot(mkSquare(sx + 1, by + 1, 188, 18, COL.btn, 53, 5))
-    UI.searchTx = mkText(sx + 8, by + 3, "", COL.dim)
-    regBot(UI.searchTx)
-    regBotBtn(UI.search)
-    UI.buttons[#UI.buttons + 1] = UI.search
-    UI.favBtn = boxButton(sx + 190 + 6, by, "favs", function()
-        X.favOnly = not X.favOnly
-        UI.spage = 1
-        S.uiDirty = true
-    end)
-    regBotBtn(UI.favBtn)
-    UI.boxed[#UI.boxed + 1] = UI.favBtn
+    -- Unfilled rect outline (1px hairline borders)
+    function R.out(x, y, w, h, c, a, z, thick, corner)
+        if R.rel then x += R.ox y += R.oy end
+        a = (a or 1) * R.gA
+        local it = nextSquare()
+        if it.mode ~= 2 then it.mode = 2 it.d.Filled = false end
+        if it.x ~= x or it.y ~= y then it.x, it.y = x, y it.d.Position = Vector2.new(x, y) end
+        if it.w ~= w or it.h ~= h then it.w, it.h = w, h it.d.Size = Vector2.new(w, h) end
+        local col = Color3.fromRGB(c[1], c[2], c[3])
+        if it.col ~= col then it.col = col it.d.Color = col end
+        if it.a ~= a then it.a = a it.d.Transparency = a end
+        thick = thick or 1
+        if it.th ~= thick then it.th = thick it.d.Thickness = thick end
+        z = z or 59
+        if it.z ~= z then it.z = z it.d.ZIndex = z end
+        corner = corner or 0
+        if it.corner ~= corner then
+            it.corner = corner
+            pcall(function() it.d.Corner = corner end)
+        end
+        if not it.vis then it.vis = true it.d.Visible = true end
+        return it
+    end
 
-    local labels = {
-        { "clear all", function() clearAll() end },
-        { "restore", function() if UI.wsel then choose(UI.wsel, "(default)", false) end end },
+    -- Crisp pixel text: ProggyClean bitmap (Fonts.UI), no black Outline, integer positions.
+    -- Glyphs land at Position.Y + 2..+9 (caps), +1..+9 (ascenders), +10..+12 (descenders).
+    function R.text(x, y, s, c, a, z)
+        if R.rel then x += R.ox y += R.oy end
+        x = math.floor(x + 0.5)
+        y = math.floor(y + 0.5)
+        a = (a or 1) * R.gA
+        local it = nextText()
+        if it.x ~= x or it.y ~= y then it.x, it.y = x, y it.d.Position = Vector2.new(x, y) end
+        if it.txt ~= s then it.txt = s it.d.Text = s end
+        local col = Color3.fromRGB(c[1], c[2], c[3])
+        if it.col ~= col then it.col = col it.d.Color = col end
+        if it.a ~= a then it.a = a it.d.Transparency = a end
+        z = z or 63
+        if it.z ~= z then it.z = z it.d.ZIndex = z end
+        if not it.vis then it.vis = true it.d.Visible = true end
+        return it
+    end
+
+    -- ════════════════════════════════════════════════════════════════════════
+    -- TEXT METRICS: ProggyClean is strictly monospaced, 7px per character at Size 13.
+    -- ════════════════════════════════════════════════════════════════════════
+    local function tw(s)
+        return #tostring(s or "") * CHAR_W
+    end
+    R.tw = tw
+
+    local function fit(s, maxW)
+        s = tostring(s or "")
+        local maxChars = math.floor(maxW / CHAR_W)
+        if #s <= maxChars then return s end
+        if maxChars <= 2 then return string.sub(s, 1, math.max(0, maxChars)) end
+        return string.sub(s, 1, maxChars - 2) .. ".."
+    end
+
+    local function wrap(s, maxChars, maxLines)
+        local out = {}
+        s = string.gsub(tostring(s or ""), "\r", "")
+        s = string.gsub(s, "\n", " | ")
+        while #s > 0 and #out < maxLines do
+            if #s <= maxChars then out[#out + 1] = s break end
+            local cut = maxChars
+            for i = maxChars, math.max(2, maxChars - 20), -1 do
+                if string.sub(s, i, i) == " " then cut = i break end
+            end
+            out[#out + 1] = string.sub(s, 1, cut)
+            s = string.gsub(string.sub(s, cut + 1), "^%s+", "")
+            if #out == maxLines and #s > 0 then
+                local last = out[maxLines]
+                out[maxLines] = string.sub(last, 1, math.max(1, maxChars - 2)) .. ".."
+            end
+        end
+        return out
+    end
+
+    -- ════════════════════════════════════════════════════════════════════════
+    -- HIT TEST + KEY EDGES
+    -- ════════════════════════════════════════════════════════════════════════
+    function R.hit(x, y, w, h)
+        if R.modal then return false end -- dropdown open: pointer belongs to the popup only
+        if R.rel then x += R.ox y += R.oy end
+        local mx, my = R.mx, R.my
+        return mx >= x and mx < x + w and my >= y and my < y + h
+    end
+
+    function R.edge(vk)
+        local down = iskeypressed(vk) == true
+        local hit = down and not R.keys[vk]
+        R.keys[vk] = down
+        return hit
+    end
+
+    local VK_NAMES = {
+        [0x08] = "Backspace", [0x09] = "Tab", [0x0D] = "Enter", [0x10] = "Shift", [0x11] = "Ctrl",
+        [0x12] = "Alt", [0x13] = "Pause", [0x14] = "CapsLock", [0x1B] = "Escape", [0x20] = "Space",
+        [0x21] = "PageUp", [0x22] = "PageDown", [0x23] = "End", [0x24] = "Home", [0x25] = "Left",
+        [0x26] = "Up", [0x27] = "Right", [0x28] = "Down", [0x2C] = "PrintScreen", [0x2D] = "Insert",
+        [0x2E] = "Delete", [0x5B] = "LWin", [0x5C] = "RWin", [0x90] = "NumLock", [0x91] = "ScrollLock",
+        [0xA0] = "LShift", [0xA1] = "RShift", [0xA2] = "LCtrl", [0xA3] = "RCtrl", [0xA4] = "LAlt",
+        [0xA5] = "RAlt", [0xBA] = ";", [0xBB] = "=", [0xBC] = ",", [0xBD] = "-", [0xBE] = ".",
+        [0xBF] = "/", [0xC0] = "`", [0xDB] = "[", [0xDC] = "\\", [0xDD] = "]", [0xDE] = "'",
+        [0x01] = "LMB", [0x02] = "RMB", [0x04] = "MMB", [0x05] = "XButton1", [0x06] = "XButton2",
     }
-    local bx = WIN_W - 10
-    for i = 1, #labels do
-        local w = #labels[i][1] * CHAR_W + 20
-        bx -= w
-        local bb = boxButton(bx, by, labels[i][1], labels[i][2])
-        regBotBtn(bb)
-        UI.boxed[#UI.boxed + 1] = bb
-        bx -= 6
+    for i = 1, 24 do VK_NAMES[0x6F + i] = "F" .. i end
+    local function keyLabel(vk)
+        if vk >= 0x41 and vk <= 0x5A then return string.char(vk) end
+        if vk >= 0x30 and vk <= 0x39 then return string.char(vk) end
+        return VK_NAMES[vk] or string.format("Key 0x%02X", vk or 0)
     end
+    R.keyLabel = keyLabel
 
-    regBot(both(mkSquare(CX, by + 30, WIN_W - CX - 10, 1, COL.edge, 51)))
-    UI.dot = both(mkSquare(CX + 2, by + 43, 5, 5, COL.accent, 52, 2))
-    regBot(UI.dot)
-    UI.status1 = both(mkText(CX + 14, by + 38, "", COL.text))
-    regBot(UI.status1)
-    UI.status2 = both(mkText(CX + 14, by + 53, "", COL.text))
-    regBot(UI.status2)
-    UI.status3 = both(mkText(CX + 14, by + 68, "", COL.text))
-    regBot(UI.status3)
-
-    UI.rsz = both(mkSquare(WIN_W - 14, UI.winH - 14, 12, 12, COL.edge, 58, 2))
-    UI.rszIn = both(mkSquare(WIN_W - 11, UI.winH - 11, 6, 6, COL.accent, 59, 1))
-    UI.rszBtn = { rx = WIN_W - 14, ry = UI.winH - 14, w = 14, h = 14, on = true, shared = true, fn = function() end }
-    UI.buttons[#UI.buttons + 1] = UI.rszBtn
-
-    UI.tipSq = mkSquare(0, 0, 100, 18, COL.black, 90, 4)
-    UI.tipSq2 = mkSquare(0, 0, 100, 18, COL.edge, 91, 4)
-    UI.tipTx = mkText(0, 0, "", COL.bright)
-    setShow(UI.tipSq, false)
-    setShow(UI.tipSq2, false)
-    setShow(UI.tipTx, false)
-    if UI.tipTx.d then UI.tipTx.d.ZIndex = 92 end
-    UI.tipSq2.d.Size = Vector2.new(98, 16)
-
-    local cam = workspace.CurrentCamera
-    local vs = cam and cam.ViewportSize
-    if saved then
-        UI.sortApplied = saved.sortApplied == true
-    end
-    XMAS.buildTheme()
-    XMAS.buildMascot()
-    XMAS.applyFrame(1)
-    XMAS.populateFestive()
-    if SP then buildSpoofUI() end
-    applyResize()
-    S.uiDirty = true
-    if saved and vs and saved.x >= 0 and saved.y >= 0 and saved.x + 80 < vs.X and saved.y + 40 < vs.Y then
-        UI.x, UI.y = saved.x, saved.y
-        -- The saved open/closed flag is intentionally ignored: every execution starts visible.
-        UI.open = CFG.startOpen
-    elseif vs and vs.X and vs.X > WIN_W and vs.Y > WIN_H then
-        UI.x = math.floor((vs.X - WIN_W) / 2)
-        UI.y = math.floor((vs.Y - WIN_H) / 2)
-    end
-end
-
-local function styleRow(row, shown, hover, chosen, textColor)
-    row.on = shown
-    setShow(row.tx, shown)
-    setShow(row.mark, shown)
-    setShow(row.bar, shown and chosen)
-    setShow(row.sq, shown and (hover or chosen))
-    if shown then
-        setColor(row.sq, chosen and COL.rowSel or COL.rowHover)
-        setColor(row.tx, textColor)
-    end
-end
-
-local function stylePager(p, page, pages)
-    local many = pages > 1
-    p.prev.on = many
-    p.next.on = many
-    setShow(p.prev.tx, many)
-    setShow(p.next.tx, many)
-    setShow(p.text, many)
-    if many then
-        setRight(p.text, p.textRight, page .. "/" .. pages)
-        setColor(p.prev.tx, UI.hover == p.prev and COL.bright or COL.dim)
-        setColor(p.next.tx, UI.hover == p.next and COL.bright or COL.dim)
-    end
-end
-
-local function styleScroll(track, thumb, pages, page)
-    local many = pages > 1
-    setShow(track, many)
-    setShow(thumb, many)
-    if many then
-        local listH = UI.rowsVis * ROW_H
-        local th = math.max(16, math.floor(listH / pages))
-        if thumb.h ~= th then
-            thumb.h = th
-            thumb.d.Size = Vector2.new(thumb.w, th)
-        end
-        local ty = LIST_Y + math.floor((listH - th) * (page - 1) / math.max(1, pages - 1))
-        if thumb.ry ~= ty then
-            thumb.ry = ty
-            thumb.placed = false
-        end
-        setColor(thumb, UI.scrollDrag and COL.bright or COL.dim)
-    end
-end
-
-local function refreshSpoof()
-    local SS = SP and SP.state or {}
-    local hov = UI.hover
-    for i = 1, #UI.modes do
-        local b = UI.modes[i]
-        local active = b.cat == "Spoof"
-        setColor(b.tx, active and COL.bright or (hov == b and COL.text or COL.dim))
-        setShow(b.line, active)
-        setShow(b.sq, active or hov == b)
-        setColor(b.sq, active and COL.rowSel or COL.rowHover)
-    end
-    if UI.keyBtn then
-        local hot = hov == UI.keyBtn
-        setColor(UI.keyBtn.sq, hot and COL.btnHover or COL.btn)
-        if not UI.capturing then setColor(UI.keyBtn.tx, hot and COL.bright or COL.text) end
-    end
-    for i = 1, #SP_LABELS do
-        local b = UI.spRows[i]
-        local hovered = hov == b
-        setShow(b.sq, hovered)
-        setColor(b.sq, COL.rowHover)
-        setColor(b.tx, hovered and COL.bright or COL.text)
-        local val, col = "", COL.bright
-        if i == 1 then
-            val = tostring(SS.input or "")
-            if SS.enabled and SS.input ~= "MouseKeyboard" then
-                val = val .. (SS.sent == SS.input and "  (sent)" or "  (sending)")
-                if SS.sent == SS.input then col = COL.accent end
-            elseif SS.input == "MouseKeyboard" then
-                col = COL.dim
-            end
-        elseif i == 2 then
-            val = SS.enabled and "yes" or "no"
-            if SS.enabled then col = COL.accent end
-        elseif i == 3 or i == 4 then
-            local key = i == 3 and "level" or "streak"
-            local v = SS[key] or ""
-            if SS.edit == key then
-                val = (SS.buffer or "") .. "_"
-                col = COL.accent
-            elseif v == "" then
-                val = "(original)"
-                col = COL.dim
-            elseif SP and SP.isFailed(key) then
-                val = v .. "  (write failed)"
-                col = COL.warn
-            elseif SP and SP.isHeld(key) then
-                val = v .. "  (on screen)"
-            elseif not SS.enabled then
-                val = v .. "  (off)"
-                col = COL.dim
-            else
-                val = v .. "  (waiting)"
-            end
-        end
-        setText(b.vt, val)
-        setColor(b.vt, col)
-    end
-    setText(UI.spNote, "Hybrid Mode for input. Level/Streak local only. Enter saves, Esc cancels.")
-    setText(UI.status1, fit("spoof: " .. tostring(SS.status or ""), STATUS_W))
-    setText(UI.status2, "")
-    setText(UI.status3, "")
-    setColor(UI.dot, SS.enabled and COL.accent or COL.dim)
-    if UI.rsz then setColor(UI.rsz, hov == UI.rszBtn and COL.accent or COL.edge) end
-end
-
-local function refreshUI()
-    S.uiDirty = false
-    UI.tipName = nil
-    if UI.cat == "Spoof" then
-        refreshSpoof()
-        return
-    end
-
-    local kind = uiKind()
-    local desired = kind and S.cos.desired[kind] or S.desired
-    local wl
-    local wsrc = kind and S.cos.lists[kind] or S.weapons
-    local wkey = tostring(kind) .. "|" .. UI.cat
-    if not UI.sortApplied and UI._wlCache and UI._wlCache.key == wkey and UI._wlCache.src == wsrc then
-        wl = UI._wlCache.list
-    else
-        wl = {}
-        if kind then
-            wl = S.cos.lists[kind]
-        else
-            for i = 1, #S.weapons do
-                local w = S.weapons[i]
-                local cat = CATEGORY[w] or "Utility"
-                if UI.cat == "All" or cat == UI.cat then wl[#wl + 1] = w end
-            end
-        end
-        if not UI.sortApplied then UI._wlCache = { key = wkey, src = wsrc, list = wl } end
-    end
-    if not kind and UI.sortApplied then
-        local ord = {}
-        for i = 1, #wl do ord[wl[i]] = i end
-        table.sort(wl, function(a, b)
-            local da, db = S.desired[a] ~= nil, S.desired[b] ~= nil
-            if da ~= db then return da end
-            return ord[a] < ord[b]
-        end)
-    end
-    UI.wlist = wl
-    if UI.pickFirst then
-        UI.pickFirst = false
-        UI.wsel = wl[1]
-        UI.kbWpn, UI.kbSkin = 1, 1
-        UI.wpage, UI.spage = 1, 1
-        UI.kbShow = false
-    end
-    UI.kbWpn = math.clamp(UI.kbWpn, 1, math.max(1, #wl))
-    local wpages = math.max(1, math.ceil(#wl / UI.rowsVis))
-    UI.wPages = wpages
-    UI.wpage = math.clamp(UI.wpage, 1, wpages)
-
-    for i = 1, #UI.modes do
-        local b = UI.modes[i]
-        local active = (b.cat == "All" and kind == nil) or b.cat == UI.cat
-        setColor(b.tx, active and COL.bright or (UI.hover == b and COL.text or COL.dim))
-        setShow(b.line, active)
-        setShow(b.sq, active or UI.hover == b)
-        setColor(b.sq, active and COL.rowSel or COL.rowHover)
-    end
-    for i = 1, #UI.filters do
-        local b = UI.filters[i]
-        b.on = kind == nil
-        setShow(b.tx, kind == nil)
-        setColor(b.tx, b.name == UI.cat and COL.accent or (UI.hover == b and COL.text or COL.dim))
-    end
-    setShow(UI.hint, kind ~= nil)
-    if kind then
-        setText(UI.hint, "left: the " .. kind .. " you have equipped in game    right: what it shows as")
-    end
-    setText(UI.leftHead, fit((kind and ("equipped " .. kind) or "weapon") .. " (" .. #wl .. ")", LEFT_W - 20 - (wpages > 1 and 11 * CHAR_W or 0)))
-
-    for i = 1, UI.rowsVis do
-        local idx = (UI.wpage - 1) * UI.rowsVis + i
-        local w = wl[idx]
-        local row = UI.wrows[i]
-        local selected = w ~= nil and w == UI.wsel
-        local kbHere = w ~= nil and UI.kbShow and UI.kbFocus == "weapon" and idx == UI.kbWpn
-        local hover = UI.hover == row
-        row.fullName = w
-        if hover and w and #w * CHAR_W > row.textW then UI.tipName = w end
-        styleRow(row, w ~= nil, hover, selected or kbHere, selected and COL.bright or COL.text)
-        if w then
-            local d = desired[w]
-            local mark = ""
-            if d then
-                local on
-                if kind then
-                    local rec = S.cos.applied[kind][w]
-                    on = rec ~= nil and rec.to == d
-                else
-                    local ap = S.applied[w]
-                    on = ap and ap.skin == d
-                end
-                mark = on and "on" or "wait"
-                setColor(row.mark, on and COL.accent or COL.warn)
-            end
-            setRight(row.mark, row.right, mark)
-            setText(row.tx, fit(w, row.textW - (#mark > 0 and (#mark + 1) * CHAR_W or 0)))
-        end
-    end
-    stylePager(UI.wpager, UI.wpage, wpages)
-
-    local sel = UI.wsel
-    local sl = {}
-    if sel then
-        local lref = kind and S.cos.lists[kind] or S.skinsByWeapon[sel]
-        local dselNow = kind and S.cos.desired[kind][sel] or S.desired[sel]
-        local skey = tostring(sel) .. "|" .. tostring(kind) .. "|" .. X.query .. "|" .. (X.favOnly and 1 or 0) .. "|" .. (X.favVer or 0) .. "|" .. tostring(dselNow)
-        if UI._slCache and UI._slCache.key == skey and UI._slCache.src == lref then
-            sl = UI._slCache.list
-        else
-            sl = X.visibleSkins(sel, kind)
-            UI._slCache = { key = skey, src = lref, list = sl }
-        end
-    end
-    local filt = (X.query ~= "" or X.favOnly) and "  [filtered]" or ""
-    UI.slist = sl
-    if UI.kbFollow then
-        local at = table.find(sl, UI.kbFollow)
-        if at then
-            UI.kbSkin = at
-            UI.spage = math.floor((at - 1) / UI.rowsVis) + 1
-        end
-        UI.kbFollow = nil
-    end
-    UI.kbSkin = math.clamp(UI.kbSkin, 1, math.max(1, #sl))
-    local spages = math.max(1, math.ceil(#sl / UI.rowsVis))
-    UI.sPages = spages
-    UI.spage = math.clamp(UI.spage, 1, spages)
-
-    local headW = RIGHT_W - 20 - (spages > 1 and 11 * CHAR_W or 0)
-    if kind then
-        if sel then
-            setText(UI.rightHead, fit(string.lower(sel) .. " shows as", headW))
-        else
-            setText(UI.rightHead, "shows as")
-        end
-    elseif sel then
-        local eq = S.equipped[sel]
-        local eqText = eq == nil and "hold it once" or (eq == "" and "default" or eq)
-        setText(UI.rightHead, fit("skin (" .. #sl .. ")  /  equipped: " .. string.lower(eqText) .. filt, headW))
-    else
-        setText(UI.rightHead, "skin" .. filt)
-    end
-
-    for i = 1, UI.rowsVis do
-        local idx = (UI.spage - 1) * UI.rowsVis + i
-        local s = sl[idx]
-        local row = UI.srows[i]
-        local d = sel and desired[sel] or nil
-        local chosen = s ~= nil and ((s == "(default)" and d == nil) or s == d)
-        local kbHere = s ~= nil and UI.kbShow and UI.kbFocus == "skin" and idx == UI.kbSkin
-        local hover = UI.hover == row
-        row.fullName = s
-        if hover and s and s ~= "(default)" and #s * CHAR_W > row.textW then UI.tipName = s end
-        styleRow(row, s ~= nil, hover, chosen or kbHere, chosen and COL.bright or COL.text)
-        local showStar = s ~= nil and s ~= "(default)"
-        row.starBtn.on = showStar
-        setShow(row.star, showStar)
-        if showStar then setColor(row.star, X.favs[s] and COL.accent or COL.dim) end
-        if s then
-            local mark, color = "", COL.accent
-            if s ~= "(default)" and s == d then
-                if kind then
-                    local rec = S.cos.applied[kind][sel]
-                    if not (rec and rec.to == s) then
-                        mark = "wait"
-                        color = COL.warn
-                    else
-                        mark = "on"
-                    end
-                else
-                    local ap = S.applied[sel]
-                    local ov = S.over[sel]
-                    if ap and ap.skin == s then
-                        if ov and ov.skin == s then
-                            mark = "on"
-                        else
-                            mark = "model only"
-                            color = COL.warn
-                        end
-                    else
-                        mark = "wait"
-                        color = COL.warn
-                    end
-                end
-            elseif not kind and s ~= "(default)" and S.equipped[sel] == s then
-                mark = "equipped"
-                color = COL.dim
-            end
-            setColor(row.mark, color)
-            setRight(row.mark, row.right, mark)
-            setText(row.tx, fit(s, row.textW - (#mark > 0 and (#mark + 1) * CHAR_W or 0)))
-        end
-    end
+    local CAPTURE_KEYS = { 0x1B }
     do
-        local txt
-        if X.query ~= "" or X.focus then
-            txt = "/ " .. X.query .. (X.focus and "_" or "")
-        else
-            txt = "search"
-        end
-        setText(UI.searchTx, txt)
-        setColor(UI.searchTx, X.focus and COL.bright or (X.query ~= "" and COL.text or COL.dim))
-        setColor(UI.searchEdge, X.focus and COL.accent or COL.edge)
-        setColor(UI.favBtn.tx, X.favOnly and COL.accent or COL.text)
-    end
-    for i = UI.rowsVis + 1, MAXROWS do
-        local wr, sr = UI.wrows[i], UI.srows[i]
-        if wr then
-            wr.on = false
-            setShow(wr.tx, false)
-            setShow(wr.mark, false)
-            setShow(wr.bar, false)
-            setShow(wr.sq, false)
-        end
-        if sr then
-            sr.on = false
-            sr.starBtn.on = false
-            setShow(sr.tx, false)
-            setShow(sr.mark, false)
-            setShow(sr.bar, false)
-            setShow(sr.sq, false)
-            setShow(sr.star, false)
-        end
-    end
-    stylePager(UI.spager, UI.spage, spages)
-
-    setShow(UI.enable.fill, S.enabled)
-    setColor(UI.enable.tx, UI.hover == UI.enable and COL.bright or COL.text)
-    for i = 1, #UI.boxed do
-        local b = UI.boxed[i]
-        setColor(b.sq, UI.hover == b and COL.btnHover or COL.btn)
-        setColor(b.tx, UI.hover == b and COL.bright or COL.text)
-    end
-    if UI.keyBtn then
-        local hot = UI.hover == UI.keyBtn
-        setColor(UI.keyBtn.sq, hot and COL.btnHover or COL.btn)
-        if not UI.capturing then setColor(UI.keyBtn.tx, hot and COL.bright or COL.text) end
+        for vk = 0x30, 0x39 do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
+        for vk = 0x41, 0x5A do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
+        for vk = 0x60, 0x6F do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
+        for vk = 0x70, 0x87 do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = vk end
+        local extra = {
+            0x08, 0x09, 0x0D, 0x10, 0x11, 0x12, 0x13, 0x14, 0x20, 0x21, 0x22, 0x23,
+            0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E, 0x90, 0x91,
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
+            0xC0, 0xDB, 0xDC, 0xDD, 0xDE,
+        }
+        for i = 1, #extra do CAPTURE_KEYS[#CAPTURE_KEYS + 1] = extra[i] end
     end
 
-    styleScroll(UI.wTrack, UI.wThumb, wpages, UI.wpage)
-    styleScroll(UI.sTrack, UI.sThumb, spages, UI.spage)
-    if UI.rsz then setColor(UI.rsz, UI.hover == UI.rszBtn and COL.accent or COL.edge) end
-    if UI.sortBtn then setColor(UI.sortBtn.tx, UI.sortApplied and COL.accent or COL.dim) end
+    local function startCapture()
+        R.capturing = true
+        R.capAt = R.now + 0.25
+        R.focusInput = nil
+        UI.capturing = true
+        S.uiDirty = true
+    end
 
-    local st = S.status or ""
-    local max = math.max(8, math.floor(STATUS_W / CHAR_W))
-    local lines = {}
-    local rest = st
-    for li = 1, 3 do
-        if #rest <= max or li == 3 then
-            lines[li] = li == 3 and fit(rest, STATUS_W) or rest
-            break
+    local function captureStep()
+        if not R.capturing then return end
+        if R.now < R.capAt then
+            for i = 1, #CAPTURE_KEYS do R.edge(CAPTURE_KEYS[i]) end
+            return
         end
-        local cut = max
-        for i = max, math.floor(max / 2), -1 do
-            if string.sub(rest, i, i) == " " then
-                cut = i
-                break
+        local hit = nil
+        for i = 1, #CAPTURE_KEYS do
+            local vk = CAPTURE_KEYS[i]
+            if R.edge(vk) then hit = vk break end
+        end
+        if hit then
+            R.capturing = false
+            UI.capturing = false
+            if hit ~= 0x1B then
+                CFG.toggleKey = hit
+                R.keys[hit] = true -- the freshly bound key must not toggle the menu
+                if type(notify) == "function" then
+                    pcall(notify, "Rivals Skins", "menu key set: " .. keyLabel(hit), 2)
+                end
+                log("menu key: %s (0x%02X)", keyLabel(hit), hit)
+            else
+                log("menu key capture cancelled")
             end
-        end
-        lines[li] = string.sub(rest, 1, cut)
-        rest = string.sub(rest, cut + 1)
-    end
-    setText(UI.status1, lines[1] or "")
-    setText(UI.status2, lines[2] or "")
-    setText(UI.status3, lines[3] or "")
-    setColor(UI.dot, S.statusOk and COL.accent or COL.bad)
-end
-
-local function placeUI()
-    UI.moved = false
-    local spoofMode = UI.cat == "Spoof"
-    for i = 1, #UI.items do
-        local it = UI.items[i]
-        local vis = UI.open and it.show
-            and (it.both or (spoofMode and it.spoofOnly) or (not spoofMode and not it.spoofOnly))
-        if vis then
-            local px, py = UI.x + it.rx, UI.y + it.ry
-            if px ~= it._px or py ~= it._py then
-                it._px, it._py = px, py
-                it.d.Position = Vector2.new(px, py)
-                it.placed = true
-            end
-        end
-        if vis ~= it.vis then
-            it.vis = vis
-            it.d.Visible = vis
+            saveUI()
+            S.uiDirty = true
         end
     end
-end
 
--- Fast path while dragging: every item rides the window rigidly by the drag
--- delta snapshotted on mouse-down, PLUS any animation offset (rx/ry changes from
--- snow, sparkles, mascot bob/wave) and visibility toggles, so nothing freezes
--- and nothing detaches while the window moves.
-local function placeUIDrag()
-    local list = UI.dragList
-    if not list then return end
-    local ddx = UI.x - UI.dragStartX
-    local ddy = UI.y - UI.dragStartY
-    local spoofMode = UI.cat == "Spoof"
-    local open = UI.open
-    for i = 1, #list do
-        local it = list[i]
-        local vis = open and it.show
-            and (it.both or (spoofMode and it.spoofOnly) or (not spoofMode and not it.spoofOnly))
-        if vis then
-            local px = it._dpx + ddx + (it.rx - it._drx)
-            local py = it._dpy + ddy + (it.ry - it._dry)
-            if px ~= it._px or py ~= it._py then
-                it._px, it._py = px, py
-                it.d.Position = Vector2.new(px, py)
-                it.placed = true
-            end
-        end
-        if vis ~= it.vis then
-            it.vis = vis
-            it.d.Visible = vis
-        end
-    end
-end
-
-local function uiLoop()
-    local mouse = nil
-    local prevDown = false
-    local prevDown2 = false
-    local prevKeys = {}
-    local dragging, dox, doy = false, 0, 0
-    local vx, vy, vAt = 0, 0, -10
-    local refreshAt = 0
-    local lastSpKey = nil
-    local uiWorld = game.Address or 0
-
-    local function edge(vk)
-        local d = iskeypressed(vk) == true
-        local e = d and not prevKeys[vk]
-        prevKeys[vk] = d
-        return e
+    -- ════════════════════════════════════════════════════════════════════════
+    -- PERSISTENCE
+    -- ui.txt (9 numbers): x y 1 open sort rows key tab scat
+    -- legacy 8 numbers (holiday UI): x y accent open 0 sort rows key
+    -- ranks.txt: "1" / "0" rank visualizer enabled
+    -- ════════════════════════════════════════════════════════════════════════
+    function saveUI()
+        pcall(writefile, CFG.dir .. "/ui.txt", string.format("%d %d 1 %d %d %d %d %d %d",
+            math.floor(UI.x), math.floor(UI.y), UI.open and 1 or 0, UI.sortApplied and 1 or 0,
+            N_ROWS, CFG.toggleKey, R.tab, R.scat))
     end
 
-    -- Each iteration used to run inside pcall(function() ... end) with task.wait at the end.
-    -- Matcha occasionally leaves a task.wait thread suspended forever (the UI thread was found
-    -- stuck at the old task.wait line while the tick and spoof loops kept running). Driving the
-    -- UI from RunService.Heartbeat instead means every frame comes from the engine callback,
-    -- not from a sleeping script thread, so the UI cannot silently stall like that again.
-    local function uiFrame()
-            local nowDm = game.Address or 0
-            if nowDm <= 0x10000 then return end
-            if nowDm ~= uiWorld then
-                -- New server: the cached mouse (and any drag in progress) belongs to the old world.
-                uiWorld = nowDm
-                mouse = nil
-                dragging = false
-                UI.dragFast = false
-                UI.dragList = nil
-                UI.resizing = false
-                prevDown, prevDown2 = false, false
-                prevKeys = {}
-            end
-            if not mouse then
-                local lp = Players.LocalPlayer
-                mouse = lp and lp:GetMouse()
-                if not mouse then return end
-            end
-            local active = isrbxactive() == true
-            local capturingNow = UI.capturing == true
-            if capturingNow then
-                if os.clock() < (UI.captureAt or 0) then
-                    -- Arming window: sync held keys so a key already down is not captured.
-                    for i = 1, #CAPTURE_KEYS do edge(CAPTURE_KEYS[i]) end
+    function saveRanks()
+        pcall(writefile, CFG.dir .. "/ranks.txt", R.rank.enabled and "1" or "0")
+    end
+
+    local function loadSaved()
+        if not isfile(CFG.dir .. "/ui.txt") then return end
+        local ok, text = pcall(readfile, CFG.dir .. "/ui.txt")
+        if not ok or type(text) ~= "string" then return end
+        local v = {}
+        for n in string.gmatch(text, "%-?%d+") do v[#v + 1] = tonumber(n) end
+        if #v < 2 then return end
+        UI.x = math.clamp(v[1], -WIN_W + 80, 4000)
+        UI.y = math.clamp(v[2], 0, 3000)
+        local key
+        if #v >= 9 then -- new layout: x y 1 open sort rows key tab scat
+            UI.sortApplied = v[5] == 1
+            key = v[7]
+            if v[8] and v[8] >= 1 and v[8] <= #TABS then R.tab = math.floor(v[8]) end
+            if v[9] and v[9] >= 1 and v[9] <= #SKIN_CATS then R.scat = math.floor(v[9]) end
+        else -- legacy holiday layout: x y accent open 0 sort rows key
+            UI.sortApplied = v[6] == 1
+            key = v[8]
+            R.tab, R.scat = TAB_SKINS, 1
+        end
+        if key and key > 0 and key < 255 then CFG.toggleKey = math.floor(key) end
+    end
+
+    local function loadRanks()
+        if not isfile(CFG.dir .. "/ranks.txt") then return end
+        local ok, text = pcall(readfile, CFG.dir .. "/ranks.txt")
+        if ok and type(text) == "string" then
+            R.rank.enabled = string.sub(text, 1, 1) == "1"
+        end
+    end
+
+    -- ════════════════════════════════════════════════════════════════════════
+    -- PREVIEW WING — separate square card beside the window (Purrly flat look)
+    -- Skins: the selected skin's official 150x150 Rivals icon (public icon
+    -- map -> cdn / Roblox thumbnail). Charms: the charm's render icon.
+    -- Finishers: the game's own finisher icon (Roblox thumbnail by asset id).
+    -- A plan with no icon falls back to the live ViewModel, rasterized here as a
+    -- shaded oriented-box render; drag that square to spin it.
+    -- Network work runs in one background task and caches raw PNGs under
+    -- CFG.dir/preview/; the frame only reads memory and drives one Drawing.Image.
+    -- ════════════════════════════════════════════════════════════════════════
+    local PW, PH, STAGE, STAGE_IN = 200, 200, 178, 176
+    local WING_GAP = 12
+    local PV_DIR = CFG.dir .. "/preview/"
+    local SKIN_MAP_URL = "https://martinikaws.github.io/rivals-skins/skin_icon_map.json"
+    local COS_URL = "https://martinikaws.github.io/rivals-skins/assets/cosmetics.js"
+    local CHARM_IMG_BASE = "https://martinikaws.github.io/rivals-skins/assets/images/charms/"
+    local THUMB_URL = "https://thumbnails.roblox.com/v1/assets?assetIds="
+    local PV = {
+        img = nil, canWorker = false, worker = false, metaLoaded = false,
+        skinMap = nil, finMap = nil, charmMap = nil,
+        info = {},                                 -- plan key -> icon spec, or false
+        icons = {}, iconOrder = {},                -- plan key -> PNG bytes (bounded)
+        diskTried = {}, iconFail = {},             -- per plan key
+        job = nil, jobSeq = 0, jobDoneId = 0,      -- one fetch request at a time
+        key = nil,                                 -- plan key on screen
+        setKey = nil, setData = nil, loaded = false, setAt = 0, -- Drawing.Image state
+        yaw = 0, pitch = 0.30, dragging = false, dragX = 0, dragY = 0,
+        boxKey = nil, boxPng = nil, boxDirty = true, boxHi = false, lastRender = 0,
+        boxes = {}, boxOrder = {}, best = {}, bestOrder = {},
+        models = {}, modelOrder = {}, modelMiss = {}, -- live ViewModel fallback lookups
+    }
+
+    -- ── PNG encoder (stored-block zlib, CRC32 table) ─────────────────────────
+    local pvCrcTab = {}
+    do
+        for i = 0, 255 do
+            local c = i
+            for _ = 1, 8 do
+                if bit32.band(c, 1) == 1 then
+                    c = bit32.bxor(bit32.rshift(c, 1), 0xEDB88320)
                 else
-                    local hit = nil
-                    for i = 1, #CAPTURE_KEYS do
-                        local vk = CAPTURE_KEYS[i]
-                        if edge(vk) then
-                            hit = vk
-                            break
+                    c = bit32.rshift(c, 1)
+                end
+            end
+            pvCrcTab[i] = c
+        end
+    end
+
+    local function pvCrc(s)
+        local c = 0xFFFFFFFF
+        for i = 1, #s do
+            c = bit32.bxor(bit32.rshift(c, 8), pvCrcTab[bit32.band(bit32.bxor(c, string.byte(s, i)), 0xFF)])
+        end
+        return bit32.bxor(c, 0xFFFFFFFF)
+    end
+
+    local function pvAdler(s)
+        local a, b = 1, 0
+        local i, n = 1, #s
+        while i <= n do
+            local e = i + 4095
+            if e > n then e = n end
+            for j = i, e do
+                a = a + string.byte(s, j)
+                b = b + a
+            end
+            a = a % 65521
+            b = b % 65521
+            i = e + 1
+        end
+        return b * 65536 + a
+    end
+
+    local function pvChunk(kind, data)
+        return string.pack(">I4", #data) .. kind .. data .. string.pack(">I4", pvCrc(kind .. data))
+    end
+
+    local function pvIsPng(s)
+        return type(s) == "string" and #s > 80 and string.sub(s, 1, 4) == "\137PNG"
+    end
+
+    local function pvPng(w, h, raw)
+        local parts = { "\137PNG\r\n\26\n", pvChunk("IHDR", string.pack(">I4>I4BBBBB", w, h, 8, 6, 0, 0, 0)) }
+        local z = { "\120\1" }
+        local pos, n = 1, #raw
+        while pos <= n do
+            local len = n - pos + 1
+            if len > 65535 then len = 65535 end
+            local final = (pos + len - 1 == n) and 1 or 0
+            z[#z + 1] = string.char(final) .. string.pack("<I2<I2", len, bit32.bxor(len, 0xFFFF))
+                .. string.sub(raw, pos, pos + len - 1)
+            pos = pos + len
+        end
+        z[#z + 1] = string.pack(">I4", pvAdler(raw))
+        parts[#parts + 1] = pvChunk("IDAT", table.concat(z))
+        parts[#parts + 1] = pvChunk("IEND", "")
+        return table.concat(parts)
+    end
+
+    -- ── software 3D fallback: model MeshParts → shaded boxes → PNG ───────────
+    -- MeshPart.Color reads 0..255 ints in Matcha, 0..1 floats on Roblox.
+    local function pvChan(v)
+        v = tonumber(v) or 0
+        if v > 0 and v <= 1.001 then v = v * 255 end
+        if v < 0 then v = 0 elseif v > 255 then v = 255 end
+        return math.floor(v + 0.5)
+    end
+
+    local function pvBuildBoxes(model)
+        local out = {}
+        local list = model:GetDescendants()
+        for i = 1, #list do
+            local ch = list[i]
+            local cn = ch.ClassName
+            if cn == "MeshPart" or cn == "Part" then
+                local okc, cf = pcall(function() return ch.CFrame end)
+                local oks, sz = pcall(function() return ch.Size end)
+                if okc and oks and cf and sz then
+                    local sx, sy, szz = tonumber(sz.X) or 0, tonumber(sz.Y) or 0, tonumber(sz.Z) or 0
+                    if sx > 0.001 and sy > 0.001 and szz > 0.001 then
+                        local nums = {}
+                        for m in string.gmatch(tostring(cf), "[-%d%.]+") do
+                            nums[#nums + 1] = tonumber(m)
                         end
-                    end
-                    if hit then
-                        UI.capturing = false
-                        if hit ~= 0x1B then
-                            CFG.toggleKey = hit
-                            -- Keep the freshly bound key from toggling on the same/next frame.
-                            prevKeys[hit] = true
-                            X.focus = false
-                            saveUI()
-                            if type(notify) == "function" then pcall(notify, "menu key set: " .. keyName(hit), "Rivals Skins", 2) end
+                        if #nums >= 12 then
+                            local cr, cg, cb = 150, 150, 155
+                            local okcol, col = pcall(function() return ch.Color end)
+                            if okcol and col then
+                                cr, cg, cb = pvChan(col.R), pvChan(col.G), pvChan(col.B)
+                            end
+                            local x, y, z = nums[1], nums[2], nums[3]
+                            local r00, r01, r02 = nums[4], nums[5], nums[6]
+                            local r10, r11, r12 = nums[7], nums[8], nums[9]
+                            local r20, r21, r22 = nums[10], nums[11], nums[12]
+                            local hx, hy, hz = sx * 0.5, sy * 0.5, szz * 0.5
+                            out[#out + 1] = {
+                                cx = x, cy = y, cz = z,
+                                ax = r00 * hx, ay = r10 * hx, az = r20 * hx,
+                                bx = r01 * hy, by = r11 * hy, bz = r21 * hy,
+                                gx = r02 * hz, gy = r12 * hz, gz = r22 * hz,
+                                r = cr, g = cg, b = cb,
+                            }
                         end
-                        S.uiDirty = true
-                        updateKeyLabel()
                     end
                 end
             end
-            local toggled = (not capturingNow) and edge(CFG.toggleKey)
-            if toggled and active then
-                UI.open = not UI.open
-                X.focus = false
-                if not UI.open and SP then SP.cancelEdit() end
+        end
+        return out
+    end
+
+    -- Orthographic view, z-buffer, key light upper-left-front, violet rim,
+    -- supersample ss x ss then box-filter down to RGBA.
+    local function pvRender(boxes, w, h, yaw, pitch, ss)
+        local n = #boxes
+        if n == 0 then return nil end
+        ss = ss or 2
+
+        local mnx, mny, mnz, mxx, mxy, mxz = 1e30, 1e30, 1e30, -1e30, -1e30, -1e30
+        for i = 1, n do
+            local b = boxes[i]
+            for s = 0, 7 do
+                local sa = (s % 2 == 1) and 1 or -1
+                local sb = (bit32.band(s, 2) ~= 0) and 1 or -1
+                local sc = (bit32.band(s, 4) ~= 0) and 1 or -1
+                local px = b.cx + sa * b.ax + sb * b.bx + sc * b.gx
+                local py = b.cy + sa * b.ay + sb * b.by + sc * b.gy
+                local pz = b.cz + sa * b.az + sb * b.bz + sc * b.gz
+                if px < mnx then mnx = px end
+                if py < mny then mny = py end
+                if pz < mnz then mnz = pz end
+                if px > mxx then mxx = px end
+                if py > mxy then mxy = py end
+                if pz > mxz then mxz = pz end
+            end
+        end
+        local ex, ey, ez = mxx - mnx, mxy - mny, mxz - mnz
+        local ccx, ccy, ccz = (mnx + mxx) * 0.5, (mny + mxy) * 0.5, (mnz + mxz) * 0.5
+
+        local baseAz = (ez >= ex * 0.85) and (math.pi * 0.5) or 0
+        local az = baseAz + yaw
+        local cp = math.cos(pitch)
+        local Ex, Ey, Ez = math.sin(az) * cp, math.sin(pitch), math.cos(az) * cp
+        local rl = math.sqrt(Ex * Ex + Ez * Ez)
+        if rl < 1e-6 then rl = 1e-6 end
+        local Rx, Ry, Rz = Ez / rl, 0, -Ex / rl
+        local Ux, Uy, Uz = Ey * Rz - Ez * Ry, Ez * Rx - Ex * Rz, Ex * Ry - Ey * Rx
+
+        local kL = 1 / math.sqrt(0.45 * 0.45 + 0.60 * 0.60 + 0.70 * 0.70)
+        local Lx = (-0.45 * Rx + 0.60 * Ux + 0.70 * Ex) * kL
+        local Ly = (-0.45 * Ry + 0.60 * Uy + 0.70 * Ey) * kL
+        local Lz = (-0.45 * Rz + 0.60 * Uz + 0.70 * Ez) * kL
+
+        local sw, sh = w * ss, h * ss
+        local pad = 8 * ss
+        local umin, umax, vmin, vmax = 1e30, -1e30, 1e30, -1e30
+        for s = 0, 7 do
+            local px = ((s % 2 == 1) and mxx or mnx) - ccx
+            local py = ((bit32.band(s, 2) ~= 0) and mxy or mny) - ccy
+            local pz = ((bit32.band(s, 4) ~= 0) and mxz or mnz) - ccz
+            local u = px * Rx + py * Ry + pz * Rz
+            local v = px * Ux + py * Uy + pz * Uz
+            if u < umin then umin = u end
+            if u > umax then umax = u end
+            if v < vmin then vmin = v end
+            if v > vmax then vmax = v end
+        end
+        local ku = (sw - 2 * pad) / math.max(umax - umin, 1e-6)
+        local kv = (sh - 2 * pad) / math.max(vmax - vmin, 1e-6)
+        local k = math.min(ku, kv)
+        if k <= 0 then return nil end
+        local invK = 1 / k
+        local uc, vc = (umin + umax) * 0.5, (vmin + vmax) * 0.5
+        local halfW, halfH = sw * 0.5, sh * 0.5
+
+        local S = {}
+        for i = 1, n do
+            local b = boxes[i]
+            local qx, qy, qz = b.cx - ccx, b.cy - ccy, b.cz - ccz
+            local a2 = b.ax * b.ax + b.ay * b.ay + b.az * b.az
+            local b2 = b.bx * b.bx + b.by * b.by + b.bz * b.bz
+            local g2 = b.gx * b.gx + b.gy * b.gy + b.gz * b.gz
+            local ia, ib, ig = 1 / a2, 1 / b2, 1 / g2
+            local la, lb, lg = math.sqrt(a2), math.sqrt(b2), math.sqrt(g2)
+            S[i] = {
+                ra = (b.ax * Rx + b.ay * Ry + b.az * Rz) * ia,
+                ua = (b.ax * Ux + b.ay * Uy + b.az * Uz) * ia,
+                ca = (b.ax * qx + b.ay * qy + b.az * qz) * ia,
+                da = (b.ax * Ex + b.ay * Ey + b.az * Ez) * ia,
+                rb = (b.bx * Rx + b.by * Ry + b.bz * Rz) * ib,
+                ub = (b.bx * Ux + b.by * Uy + b.bz * Uz) * ib,
+                cb = (b.bx * qx + b.by * qy + b.bz * qz) * ib,
+                db = (b.bx * Ex + b.by * Ey + b.bz * Ez) * ib,
+                rg = (b.gx * Rx + b.gy * Ry + b.gz * Rz) * ig,
+                ug = (b.gx * Ux + b.gy * Uy + b.gz * Uz) * ig,
+                cg = (b.gx * qx + b.gy * qy + b.gz * qz) * ig,
+                dg = (b.gx * Ex + b.gy * Ey + b.gz * Ez) * ig,
+                nax = b.ax / la, nay = b.ay / la, naz = b.az / la,
+                nbx = b.bx / lb, nby = b.by / lb, nbz = b.bz / lb,
+                ngx = b.gx / lg, ngy = b.gy / lg, ngz = b.gz / lg,
+                cu = qx * Rx + qy * Ry + qz * Rz,
+                cv = qx * Ux + qy * Uy + qz * Uz,
+                hu = math.abs(b.ax * Rx + b.ay * Ry + b.az * Rz)
+                    + math.abs(b.bx * Rx + b.by * Ry + b.bz * Rz)
+                    + math.abs(b.gx * Rx + b.gy * Ry + b.gz * Rz),
+                hv = math.abs(b.ax * Ux + b.ay * Uy + b.az * Uz)
+                    + math.abs(b.bx * Ux + b.by * Uy + b.bz * Uz)
+                    + math.abs(b.gx * Ux + b.gy * Uy + b.gz * Uz),
+                r = b.r, g = b.g, b = b.b,
+            }
+        end
+
+        local zbuf, cbuf = {}, {}
+        for i = 1, n do
+            local s = S[i]
+            local x0 = math.floor(halfW - 1 + (s.cu - s.hu - uc) * k)
+            local x1 = math.ceil(halfW + 1 + (s.cu + s.hu - uc) * k)
+            local y0 = math.floor(halfH - 1 - (s.cv + s.hv - vc) * k)
+            local y1 = math.ceil(halfH + 1 - (s.cv - s.hv - vc) * k)
+            if x0 < 0 then x0 = 0 end
+            if y0 < 0 then y0 = 0 end
+            if x1 > sw - 1 then x1 = sw - 1 end
+            if y1 > sh - 1 then y1 = sh - 1 end
+            local ra, ua, ca, da = s.ra, s.ua, s.ca, s.da
+            local rb, ub, cb0, db = s.rb, s.ub, s.cb, s.db
+            local rg, ug, cg0, dg = s.rg, s.ug, s.cg, s.dg
+            local r0c, g0c, b0c = s.r, s.g, s.b
+            for py = y0, y1 do
+                local v = vc - (py + 0.5 - halfH) * invK
+                local row = py * sw
+                for px = x0, x1 do
+                    local u = uc + (px + 0.5 - halfW) * invK
+                    local a0 = u * ra + v * ua - ca
+                    local b0 = u * rb + v * ub - cb0
+                    local g0 = u * rg + v * ug - cg0
+                    local ok = true
+                    local tlo, thi, axis = -1e30, 1e30, 0
+                    if da > -1e-9 and da < 1e-9 then
+                        if a0 < -1 or a0 > 1 then ok = false end
+                    else
+                        local t1, t2 = (-1 - a0) / da, (1 - a0) / da
+                        if t1 > t2 then t1, t2 = t2, t1 end
+                        if t1 > tlo then tlo = t1 end
+                        if t2 < thi then thi = t2 axis = 1 end
+                        if tlo > thi then ok = false end
+                    end
+                    if ok then
+                        if db > -1e-9 and db < 1e-9 then
+                            if b0 < -1 or b0 > 1 then ok = false end
+                        else
+                            local t1, t2 = (-1 - b0) / db, (1 - b0) / db
+                            if t1 > t2 then t1, t2 = t2, t1 end
+                            if t1 > tlo then tlo = t1 end
+                            if t2 < thi then thi = t2 axis = 2 end
+                            if tlo > thi then ok = false end
+                        end
+                    end
+                    if ok then
+                        if dg > -1e-9 and dg < 1e-9 then
+                            if g0 < -1 or g0 > 1 then ok = false end
+                        else
+                            local t1, t2 = (-1 - g0) / dg, (1 - g0) / dg
+                            if t1 > t2 then t1, t2 = t2, t1 end
+                            if t1 > tlo then tlo = t1 end
+                            if t2 < thi then thi = t2 axis = 3 end
+                            if tlo > thi then ok = false end
+                        end
+                    end
+                    if ok and axis > 0 then
+                        local idx = row + px + 1
+                        local old = zbuf[idx]
+                        if old == nil or thi > old then
+                            local nx, ny, nz
+                            if axis == 1 then
+                                local sg = (da > 0) and 1 or -1
+                                nx, ny, nz = sg * s.nax, sg * s.nay, sg * s.naz
+                            elseif axis == 2 then
+                                local sg = (db > 0) and 1 or -1
+                                nx, ny, nz = sg * s.nbx, sg * s.nby, sg * s.nbz
+                            else
+                                local sg = (dg > 0) and 1 or -1
+                                nx, ny, nz = sg * s.ngx, sg * s.ngy, sg * s.ngz
+                            end
+                            local lam = nx * Lx + ny * Ly + nz * Lz
+                            if lam < 0 then lam = 0 end
+                            local ndv = nx * Ex + ny * Ey + nz * Ez
+                            if ndv < 0 then ndv = -ndv end
+                            local rim = 1 - ndv
+                            rim = rim * rim
+                            local shade = 0.42 + 0.62 * lam
+                            local rr = r0c * shade + 10 + rim * 52
+                            local gg = g0c * shade + 10 + rim * 34
+                            local bb = b0c * shade + 14 + rim * 128
+                            if rr > 255 then rr = 255 end
+                            if gg > 255 then gg = 255 end
+                            if bb > 255 then bb = 255 end
+                            zbuf[idx] = thi
+                            cbuf[idx] = math.floor(rr) * 65536 + math.floor(gg) * 256 + math.floor(bb)
+                        end
+                    end
+                end
+            end
+        end
+
+        local rows = {}
+        local ss2 = ss * ss
+        for y = 0, h - 1 do
+            local row = { "\0" }
+            for x = 0, w - 1 do
+                local sr, sg, sb, cnt = 0, 0, 0, 0
+                for dy = 0, ss - 1 do
+                    local base = (y * ss + dy) * sw
+                    for dx = 0, ss - 1 do
+                        local c = cbuf[base + x * ss + dx + 1]
+                        if c then
+                            sr = sr + math.floor(c / 65536)
+                            sg = sg + (math.floor(c / 256) % 256)
+                            sb = sb + (c % 256)
+                            cnt = cnt + 1
+                        end
+                    end
+                end
+                if cnt == 0 then
+                    row[#row + 1] = "\0\0\0\0"
+                else
+                    local inv = 1 / cnt
+                    local aa = math.floor(cnt / ss2 * 255 + 0.5)
+                    row[#row + 1] = string.char(math.floor(sr * inv + 0.5), math.floor(sg * inv + 0.5),
+                        math.floor(sb * inv + 0.5), aa)
+                end
+            end
+            rows[#rows + 1] = table.concat(row)
+        end
+        return pvPng(w, h, table.concat(rows))
+    end
+
+    -- ── icon lookup: plan -> { key, mode, url | assetId, cdn } ────────────────
+    local function pvIconInfo(plan)
+        if plan.kind == "charm" then
+            local e = PV.charmMap and PV.charmMap[plan.name]
+            if type(e) == "table" and type(e.file) == "string" and e.file ~= "" then
+                local file = e.file
+                return {
+                    key = "charm_" .. string.gsub(string.lower(file), "[^%w]", "_"),
+                    mode = "url",
+                    url = CHARM_IMG_BASE .. file,
+                }
+            end
+            return nil
+        elseif plan.kind == "finisher" then
+            local e = PV.finMap and PV.finMap[plan.name]
+            if type(e) == "table" and type(e.file) == "string" then
+                local id = string.match(e.file, "(%d+)")
+                if id then return { key = "fin_" .. id, mode = "rbx", assetId = id } end
+            end
+            return nil
+        end
+        local wm = PV.skinMap and PV.skinMap[plan.weapon]
+        local e = wm and wm[plan.skin]
+        if type(e) == "table" and e.assetId ~= nil then
+            local id = tostring(e.assetId)
+            return { key = "skin_" .. id, mode = "rbx", assetId = id, cdn = e.cdnUrl }
+        end
+        return nil
+    end
+
+    -- Roblox thumbnail for an Image asset (retries while the thumbnail renders).
+    local function pvThumbPng(assetId)
+        local hs = game:GetService("HttpService")
+        local url = THUMB_URL .. tostring(assetId) .. "&size=150x150&format=Png"
+        for _ = 1, 4 do
+            local okj, jr = pcall(httpget, url)
+            if not okj or type(jr) ~= "string" or #jr < 20 then return nil end
+            local okd, j = pcall(function() return hs:JSONDecode(jr) end)
+            if not okd or type(j) ~= "table" or type(j.data) ~= "table" or type(j.data[1]) ~= "table" then
+                return nil
+            end
+            local d = j.data[1]
+            if d.state == "Completed" then
+                if type(d.imageUrl) ~= "string" then return nil end
+                local okb, png = pcall(httpget, d.imageUrl)
+                if okb and pvIsPng(png) then return png end
+                return nil
+            elseif d.state ~= "Pending" then
+                return nil
+            end
+            task.wait(0.35)
+        end
+        return nil
+    end
+
+    local function pvFetchIcon(info)
+        if info.mode == "url" then
+            local ok, png = pcall(httpget, info.url)
+            if ok and pvIsPng(png) then return png end
+            return nil
+        end
+        if type(info.cdn) == "string" and info.cdn ~= "" then
+            local ok, png = pcall(httpget, info.cdn)
+            if ok and pvIsPng(png) then return png end
+        end
+        return pvThumbPng(info.assetId)
+    end
+
+    -- ── background worker: load catalogs once, then serve icon jobs ──────────
+    local function pvLoadMeta()
+        local hs = game:GetService("HttpService")
+        local function fetchText(name, url, minLen)
+            local okc, cached = pcall(readfile, PV_DIR .. name)
+            if okc and type(cached) == "string" and #cached >= minLen then return cached end
+            local okh, body = pcall(httpget, url)
+            if okh and type(body) == "string" and #body >= minLen then
+                pcall(writefile, PV_DIR .. name, body)
+                return body
+            end
+            return nil
+        end
+
+        -- 1) skin icon map: weapon -> skin -> { assetId, cdnUrl, rarity }
+        local raw = fetchText("skin_map.txt", SKIN_MAP_URL, 1000)
+        if raw then
+            local okd, mp = pcall(function() return hs:JSONDecode(raw) end)
+            if okd and type(mp) == "table" then PV.skinMap = mp end
+        end
+
+        -- 2) cosmetics index: FINISHERS and CHARMS as [name, rarity, icon file]
+        local cs = fetchText("cosmetics.txt", COS_URL, 1000)
+        if cs then
+            local fi = string.find(cs, "window.FINISHERS", 1, true)
+            local ci = string.find(cs, "window.CHARMS", 1, true)
+            if fi and ci and ci > fi then
+                local function parsePart(part, dst)
+                    for nm, rar, file in string.gmatch(part, '%[%s*"([^"]*)"%s*,%s*"([^"]*)"%s*,%s*"([^"]*)"%s*%]') do
+                        dst[nm] = { rarity = rar, file = file }
+                    end
+                end
+                PV.finMap = {}
+                parsePart(string.sub(cs, fi, ci - 1), PV.finMap)
+                PV.charmMap = {}
+                parsePart(string.sub(cs, ci), PV.charmMap)
+            end
+        end
+    end
+
+    local function pvWorker()
+        pcall(pvLoadMeta)
+        PV.metaLoaded = true
+        while S.running and not S.dead do
+            local job = PV.job
+            if job and job.id ~= PV.jobDoneId then
+                PV.jobDoneId = job.id
+                local ok, png = pcall(pvFetchIcon, job.info)
+                if ok and pvIsPng(png) then
+                    PV.icons[job.key] = png
+                    PV.iconOrder[#PV.iconOrder + 1] = job.key
+                    pcall(writefile, job.path, png)
+                else
+                    PV.iconFail[job.key] = os.clock()
+                end
+                if PV.job and PV.job.id == job.id then PV.job = nil end
+            end
+            task.wait(0.05)
+        end
+    end
+
+    local function pvEnsureWorker()
+        if PV.worker then return end
+        local okTask = type(task) == "table" and type(task.spawn) == "function" and type(task.wait) == "function"
+        if not okTask or type(httpget) ~= "function" or type(Drawing) ~= "table" then return end
+        if type(readfile) ~= "function" or type(writefile) ~= "function" then return end
+        PV.canWorker = true
+        PV.worker = true
+        local ok = pcall(function()
+            task.spawn(function()
+                local okw, e = pcall(pvWorker)
+                if not okw then
+                    PV.metaLoaded = true
+                    pcall(log, "preview worker: %s", tostring(e))
+                end
+            end)
+        end)
+        if not ok then PV.worker = false end
+    end
+
+    local function pvGetImage()
+        if PV.img then return PV.img end
+        local ok, d = pcall(Drawing.new, "Image")
+        if not ok or not d then return nil end
+        pcall(function()
+            d.Visible = false
+            d.ZIndex = 58
+        end)
+        PV.img = d
+        if UI and UI.items then UI.items[#UI.items + 1] = { d = d } end
+        return d
+    end
+
+    local function pvHide()
+        if PV.img then pcall(function() PV.img.Visible = false end) end
+    end
+
+    -- ── plan: what the current selection shows (target, not source) ──────────
+    local function pvPlan()
+        local tab = R.tab
+        local sel = R.wsel
+        if type(sel) ~= "string" or sel == "" then return nil end
+        if tab == TAB_SKINS then
+            local desired = S.desired and S.desired[sel]
+            local target = nil
+            if type(desired) == "string" and desired ~= "" and desired ~= "(default)" then target = desired end
+            return {
+                kind = target and "skin" or "stock",
+                key = "skin|" .. sel .. "|" .. (target or "Standard"),
+                name = target or sel,
+                weapon = sel,
+                skin = target or "Standard",
+            }
+        elseif tab == TAB_CHARMS then
+            local d = S.cos and S.cos.desired and S.cos.desired.charm
+            local to = (d and d[sel]) or sel
+            return { kind = "charm", key = "charm|" .. sel .. "|" .. tostring(to), name = to, from = sel }
+        elseif tab == TAB_FINISHERS then
+            local d = S.cos and S.cos.desired and S.cos.desired.finisher
+            local to = (d and d[sel]) or sel
+            return { kind = "finisher", key = "fin|" .. sel .. "|" .. tostring(to), name = to, from = sel }
+        end
+        return nil
+    end
+
+    local function pvResolveModel(plan)
+        local model = nil
+        pcall(function()
+            local lp = Players.LocalPlayer
+            local ps = lp:FindFirstChild("PlayerScripts")
+            local assets = ps and ps:FindFirstChild("Assets")
+            if not assets then return end
+            if plan.kind == "charm" then
+                local ch = assets:FindFirstChild("Charms")
+                model = ch and ch:FindFirstChild(plan.name) or nil
+                return
+            end
+            local vm = assets:FindFirstChild("ViewModels")
+            if not vm then return end
+            if plan.kind == "stock" then
+                local wf = vm:FindFirstChild("Weapons")
+                model = wf and wf:FindFirstChild(plan.weapon) or nil
+                return
+            end
+            local e = S.skinIndex and S.skinIndex[plan.name]
+            local folder = e and e.folder
+            if folder then
+                local f = vm:FindFirstChild(folder)
+                model = f and f:FindFirstChild(plan.name) or nil
+            end
+            if not model then
+                local fs = vm:GetChildren()
+                for i = 1, #fs do
+                    local m = fs[i]:FindFirstChild(plan.name)
+                    if m then model = m break end
+                end
+            end
+        end)
+        return model
+    end
+
+    local function pvRenderBoxes(plan, model, yaw, pitch, ss)
+        local bkey = plan.key .. "|box"
+        local boxes = PV.boxes[bkey]
+        if boxes == nil then
+            local ok, b = pcall(pvBuildBoxes, model)
+            if not ok or type(b) ~= "table" or #b == 0 then
+                PV.boxes[bkey] = false
+                return nil
+            end
+            boxes = b
+            PV.boxes[bkey] = boxes
+            PV.boxOrder[#PV.boxOrder + 1] = bkey
+            while #PV.boxOrder > 16 do
+                local old = table.remove(PV.boxOrder, 1)
+                PV.boxes[old] = nil
+            end
+        elseif boxes == false then
+            return nil
+        end
+        local ok2, png = pcall(pvRender, boxes, STAGE_IN, STAGE_IN, yaw, pitch, ss or 2)
+        if ok2 and type(png) == "string" then return png end
+        return nil
+    end
+
+    local function pvDraw()
+        local plan = R.pv
+        if not plan then
+            pvHide()
+            PV.key = nil
+            PV.dragging = false
+            return
+        end
+        pvEnsureWorker()
+        local img = pvGetImage()
+        local now = os.clock()
+        local metaReady = PV.metaLoaded or not PV.canWorker
+        local pkey = plan.key
+        local gA = R.gA or 1
+
+        -- keep the in-memory icon cache bounded (drop oldest not on screen)
+        while #PV.iconOrder > 40 do
+            local old = table.remove(PV.iconOrder, 1)
+            if old ~= PV.key and old ~= pkey then PV.icons[old] = nil end
+        end
+
+        -- Wing placement: right of the window; flips left / clamps near edges.
+        local wx, wy = WIN_W + WING_GAP, PANE_Y
+        local vw, vh = R.viewW or 1920, R.viewH or 1080
+        local ox, oy = R.ox or 0, R.oy or 0
+        if ox + wx + PW > vw - 2 then wx = -WING_GAP - PW end
+        if ox + wx < 2 then wx = math.max(2 - ox, vw - 2 - PW - ox) end
+        local maxWy = vh - 4 - PH - oy
+        if wy > maxWy then wy = maxWy end
+        if oy + wy < 2 then wy = 2 - oy end
+        local sx, sy = wx + 11, wy + 11
+        local hover = R.hit(sx, sy, STAGE, STAGE)
+
+        if PV.key ~= pkey then
+            PV.key = pkey
+            PV.yaw, PV.pitch = 0, 0.30
+            PV.dragging = false
+            PV.boxKey = nil
+            PV.boxPng = nil
+            PV.boxDirty = true
+            PV.boxHi = false
+            PV.lastRender = 0
+            PV.loaded = false
+            PV.setKey = nil
+            PV.setData = nil
+        end
+
+        -- 1) icon: memory, then disk cache, then queue a background fetch
+        local png = PV.icons[pkey]
+        local info = nil
+        if not png and metaReady then
+            info = PV.info[pkey]
+            if info == nil then
+                local ok, inf = pcall(pvIconInfo, plan)
+                info = (ok and inf) or false
+                PV.info[pkey] = info
+            end
+            if info then
+                if not PV.diskTried[pkey] then
+                    PV.diskTried[pkey] = true
+                    local okr, data = pcall(readfile, PV_DIR .. info.key .. ".txt")
+                    if okr and pvIsPng(data) then
+                        PV.icons[pkey] = data
+                        PV.iconOrder[#PV.iconOrder + 1] = pkey
+                        png = data
+                    end
+                end
+                if not png then
+                    local failAt = PV.iconFail[pkey]
+                    if not failAt or now - failAt > 6 then
+                        if not (PV.job and PV.job.key == pkey) then
+                            PV.jobSeq = PV.jobSeq + 1
+                            PV.job = {
+                                id = PV.jobSeq, key = pkey, info = info,
+                                path = PV_DIR .. info.key .. ".txt",
+                            }
+                        end
+                    end
+                end
+            end
+        end
+
+        local iconPending = false
+        if not png then
+            if not metaReady then
+                iconPending = true
+            elseif info and PV.iconFail[pkey] == nil then
+                iconPending = true -- first fetch in flight (catalog job queue)
+            end
+        end
+
+        -- 2) no icon -> live model fallback (drag-to-spin)
+        local usingBoxes = false
+        if not png and not iconPending then
+            local model = PV.models[pkey]
+            if model == nil then
+                local missAt = PV.modelMiss[pkey]
+                if not missAt or now - missAt > 2 then
+                    local okm, m = pcall(pvResolveModel, plan)
+                    if okm and m then
+                        model = m
+                        PV.models[pkey] = m
+                        PV.modelOrder[#PV.modelOrder + 1] = pkey
+                        while #PV.modelOrder > 24 do
+                            local old = table.remove(PV.modelOrder, 1)
+                            if old ~= pkey and old ~= PV.key then PV.models[old] = nil end
+                        end
+                    else
+                        PV.modelMiss[pkey] = now
+                    end
+                end
+            end
+            if model then
+                usingBoxes = true
+                if hover and R.clicked and not PV.dragging then
+                    PV.dragging = true
+                    PV.dragX, PV.dragY = R.mx, R.my
+                end
+                if PV.dragging then
+                    if R.down then
+                        local dx, dy = R.mx - PV.dragX, R.my - PV.dragY
+                        if dx ~= 0 or dy ~= 0 then
+                            PV.dragX, PV.dragY = R.mx, R.my
+                            PV.yaw = PV.yaw - dx * 0.012
+                            PV.pitch = math.clamp(PV.pitch + dy * 0.008, -0.9, 1.15)
+                            PV.boxDirty = true
+                            PV.boxHi = false
+                        end
+                    else
+                        PV.dragging = false
+                        PV.boxDirty = true -- re-render settled view at full quality
+                    end
+                end
+                local atRest = PV.yaw == 0 and PV.pitch == 0.30
+                if not PV.dragging then
+                    if PV.boxKey ~= pkey or PV.boxDirty or not PV.boxPng then
+                        local cached = atRest and PV.best[pkey] or nil
+                        if cached then
+                            PV.boxPng, PV.boxKey = cached, pkey
+                            PV.boxDirty, PV.boxHi = false, true
+                        else
+                            local r = pvRenderBoxes(plan, model, PV.yaw, PV.pitch, atRest and 2 or 1)
+                            if r then
+                                PV.boxPng, PV.boxKey = r, pkey
+                                PV.boxDirty, PV.boxHi = false, atRest
+                                if atRest then
+                                    if not PV.best[pkey] then PV.bestOrder[#PV.bestOrder + 1] = pkey end
+                                    PV.best[pkey] = r
+                                    while #PV.bestOrder > 8 do
+                                        local old = table.remove(PV.bestOrder, 1)
+                                        PV.best[old] = nil
+                                    end
+                                end
+                            end
+                        end
+                    end
+                elseif PV.boxDirty and now - PV.lastRender >= 0.045 then
+                    PV.lastRender = now
+                    local r = pvRenderBoxes(plan, model, PV.yaw, PV.pitch, 1)
+                    if r then
+                        PV.boxPng, PV.boxKey = r, pkey
+                        PV.boxDirty, PV.boxHi = false, false
+                    end
+                end
+                if PV.boxKey == pkey and PV.boxPng then png = PV.boxPng end
+            end
+        elseif PV.dragging then
+            PV.dragging = false
+        end
+
+        -- 3) hand bytes to the single pooled Image, poll decode once per change
+        if img and png then
+            if PV.setKey ~= pkey or PV.setData ~= png then
+                pcall(function() img.Data = png end)
+                PV.setKey, PV.setData = pkey, png
+                PV.loaded = false
+                PV.setAt = now
+            elseif not PV.loaded and now - PV.setAt >= 0.015 then
+                local okl, isl = pcall(function() return img.IsLoaded end)
+                if okl and isl == true then PV.loaded = true end
+            end
+        end
+        local ready = img ~= nil and png ~= nil and PV.setKey == pkey and PV.setData == png and PV.loaded
+
+        -- 4) the wing: whitish-lavender halo (same recipe as the window), black contour, 1px grey border, flat fill
+        for i = 1, 16 do
+            local f = i / 16
+            R.out(wx - i, wy - i, PW + i * 2, PH + i * 2, R.glow(f), 0.80 * (1 - f) * (1 - f) * (1 - f) + 0.018, 41, 1)
+        end
+        R.rect(wx - 1, wy - 1, PW + 2, PH + 2, PAL.black, 1, 46)
+        R.rect(wx, wy, PW, PH, PAL.gray60, 1, 47)
+        R.rect(wx + 1, wy + 1, PW - 2, PH - 2, PAL.surface, 1, 48)
+
+        local legend = "preview"
+        R.rect(wx + 9, wy - 6, tw(legend) + 6, 14, PAL.surface, 1, 49)
+        R.text(wx + 12, wy - 6, legend, PAL.accentHi, 1, 55)
+
+        R.rect(sx, sy, STAGE, STAGE, PAL.inset, 1, 50)
+        if not ready then
+            local msg, col = "no preview", PAL.t120
+            if png then
+                msg, col = "loading image..", PAL.t160
+            elseif iconPending then
+                msg, col = "loading preview..", PAL.t160
+            end
+            local mw = tw(msg)
+            R.text(sx + math.floor((STAGE - mw) / 2 + 0.5), sy + math.floor((STAGE - 13) / 2 + 0.5), msg, col, 1, 63)
+        end
+        R.out(sx, sy, STAGE, STAGE, (hover and usingBoxes) and PAL.accent or PAL.gray60, 1, 51, 1)
+
+        if img then
+            pcall(function()
+                if ready and gA > 0.06 then
+                    img.Position = Vector2.new(math.floor(ox + sx + 1 + 0.5), math.floor(oy + sy + 1 + 0.5))
+                    img.Size = Vector2.new(STAGE_IN, STAGE_IN)
+                    img.ZIndex = 58
+                    img.Transparency = gA
+                    img.Visible = true
+                else
+                    img.Visible = false
+                end
+            end)
+        end
+    end
+
+    -- ════════════════════════════════════════════════════════════════════════
+    -- WIDGETS (Purrly Saviour: square corners, flat fills, 1px outlines, violet accent)
+    -- ════════════════════════════════════════════════════════════════════════
+    -- Checkbox: 10x10 square, violet fill + dark tick when on, dark hole + gray
+    -- outline when off; lowercase label at +16.
+    local function checkbox(x, y, label, value)
+        local w = 16 + tw(label)
+        local hit = R.hit(x - 4, y - 5, w + 10, 20)
+        if value then
+            R.rect(x, y, 10, 10, hit and PAL.accentHi or PAL.accent, 1, 61)
+            R.text(x + 2, y - 1, "x", PAL.onAccent, 1, 62)
+        else
+            R.rect(x, y, 10, 10, PAL.inset, 1, 61)
+            R.out(x, y, 10, 10, hit and PAL.gray80 or PAL.gray60, 1, 62, 1)
+        end
+        R.text(x + 16, y - 1, label, hit and PAL.white or (value and PAL.t220 or PAL.t160), 1, 63)
+        if R.clicked and hit then return not value end
+        return value
+    end
+
+    -- Square button. active=true → solid violet accent (primary / toggled on);
+    -- neutral = flat grey face with a 1px grey outline.
+    local function button(x, y, w, h, label, active, enabled)
+        local hit = enabled ~= false and R.hit(x, y, w, h) or false
+        local fill, rim, tc
+        if active then
+            fill = hit and PAL.accentHi or PAL.accent
+            rim = hit and PAL.white or PAL.accentHi
+            tc = PAL.onAccent
+        else
+            fill = hit and PAL.btn or PAL.field
+            rim = hit and PAL.gray80 or PAL.gray60
+            tc = hit and PAL.white or PAL.t220
+        end
+        if enabled == false then fill, rim, tc = PAL.field, PAL.gray60, PAL.gray75 end
+        R.rect(x, y, w, h, fill, 1, 60)
+        R.out(x, y, w, h, rim, 1, 61, 1)
+        R.text(x + math.floor((w - tw(label)) / 2), y + math.floor((h - 13) / 2) + 1, label, tc, 1, 64)
+        return hit
+    end
+
+    -- Keybind box (Settings / Spoof "None" in Purrly): flat field, 1px grey outline.
+    local function keybindButton(x, y, label)
+        local w = tw(label) + 16
+        local hit = R.hit(x, y, w, 20)
+        R.rect(x, y, w, 20, hit and PAL.btn or PAL.field, 1, 60)
+        R.out(x, y, w, 20, hit and PAL.gray80 or PAL.gray60, 1, 61, 1)
+        R.text(x + 8, y + 4, label, PAL.white, 1, 64)
+        return hit
+    end
+
+    -- Dropdown box (Spoof input): 140x20 flat field, 1px outline; opens R.popup below.
+    local function comboBox(x, y, opts, selIdx, open)
+        local hit = R.hit(x, y, BOX_W, 20)
+        R.rect(x, y, BOX_W, 20, PAL.field, 1, 60)
+        R.out(x, y, BOX_W, 20, open and PAL.accent or (hit and PAL.gray80 or PAL.gray60), 1, 61, 1)
+        R.text(x + 8, y + 4, opts[selIdx] or "?", open and PAL.accentHi or PAL.white, 1, 64)
+        R.text(x + BOX_W - 14, y + 4, open and "-" or "+", PAL.t160, 1, 64)
+        return hit
+    end
+
+    local function drawPopup(p)
+        local n = #p.opts
+        local x, y, w = p.bx, p.by + 21, BOX_W
+        R.rect(x, y, w, n * 18 + 4, PAL.panel, 1, 70)
+        R.out(x, y, w, n * 18 + 4, PAL.gray60, 1, 71, 1)
+        for i = 1, n do
+            local oy = y + 2 + (i - 1) * 18
+            local hit = R.hit(x + 2, oy, w - 4, 18)
+            local sel = i == p.sel
+            if hit then R.rect(x + 2, oy, w - 4, 18, PAL.gray60, 1, 72)
+            elseif sel then R.rect(x + 2, oy, w - 4, 18, PAL.accentBg, 1, 72) end
+            R.text(x + 8, oy + 3, p.opts[i], sel and PAL.accentHi or (hit and PAL.white or PAL.t220), 1, 73)
+            if hit and R.clicked then
+                R.popupPick = i
+                return
+            end
+        end
+        -- Any click that missed an option row dismisses the popup (box, gap, outside)
+        if R.clicked then
+            R.popup = nil
+            R.curCombo = nil
+        end
+    end
+
+    -- Text input: square dark field, 1px grey outline (violet while focused), violet caret.
+    local function textInput(x, y, w, h, value, focused, cursor, placeholder)
+        local hit = R.hit(x, y, w, h)
+        R.rect(x, y, w, h, PAL.field, 1, 60)
+        R.out(x, y, w, h, focused and PAL.accent or (hit and PAL.gray80 or PAL.gray60), 1, 61, 1)
+        local showVal = value ~= ""
+        local shown = showVal and value or placeholder
+        local maxChars = math.floor((w - 14) / CHAR_W)
+        R.text(x + 7, y + math.floor((h - 13) / 2) + 1, string.sub(shown, 1, maxChars), showVal and PAL.white or PAL.t150, 1, 64)
+        if focused then
+            local cpos = math.clamp(cursor or #value, 0, math.max(0, maxChars - 1))
+            local cx = x + 7 + cpos * CHAR_W
+            if (R.now * 2) % 2 < 1.2 then
+                R.rect(math.min(cx, x + w - 8), y + 4, 1, h - 8, PAL.accentHi, 1, 65)
+            end
+        end
+        return hit
+    end
+
+    -- List row: square violet-tinted selection + 2px accent bar, square hover fill.
+    local function listRow(x, y, w, text, mark, markCol, selected, empty)
+        if empty then return false end
+        local hit = R.hit(x, y, w, ROW_H)
+        if selected then
+            R.rect(x, y, w, ROW_H, PAL.accentBg, 1, 57)
+            R.rect(x, y, 2, ROW_H, PAL.accent, 1, 58)
+        elseif hit then
+            R.rect(x, y, w, ROW_H, PAL.rowHover, 1, 57)
+        end
+        local tc = (selected or hit) and PAL.white or PAL.t220
+        local mw = (mark and mark ~= "") and (tw(mark) + 12) or 0
+        R.text(x + 10, y + 3, fit(text, w - 20 - mw), tc, 1, 62)
+        if mark and mark ~= "" then
+            R.text(x + w - 12 - tw(mark), y + 3, mark, markCol or PAL.accentHi, 1, 62)
+        end
+        return hit
+    end
+
+    local function inputState(id, init, maxLen)
+        local q = R.inputsById[id]
+        if not q then
+            q = { s = init or "", maxLen = maxLen }
+            R.inputsById[id] = q
+        else
+            q.maxLen = maxLen
+        end
+        return q
+    end
+
+    -- Fieldset group box (Purrly): flat dark pane, 1px grey outline, square corners;
+    -- the group name sits in a gap in the top border (legend), exactly like Saviour's
+    -- "Ambolt" / "Settings" boxes.
+    local function paneBox(x, y, w, h, title)
+        R.rect(x, y, w, h, PAL.surface, 1, 52)
+        R.out(x, y, w, h, PAL.gray60, 1, 53, 1)
+        if title and title ~= "" then
+            local t = fit(title, w - 30)
+            R.rect(x + 9, y - 6, tw(t) + 6, 14, PAL.surface, 1, 54)
+            R.text(x + 12, y - 6, t, PAL.accentHi, 1, 55)
+        end
+    end
+
+    -- Pager "< page/pages >" right-aligned at xRight. Returns prevHit, nextHit.
+    local function pager(xRight, y, page, pages)
+        local s = "< " .. page .. "/" .. pages .. " >"
+        local w = tw(s)
+        local x = xRight - w
+        local prevHit = R.hit(x - 4, y - 5, 19, 23)
+        local nextHit = R.hit(x + w - 14, y - 5, 19, 23)
+        local canPrev, canNext = page > 1, page < pages
+        R.text(x, y, "<", canPrev and (prevHit and PAL.white or PAL.t220) or PAL.gray75, 1, 62)
+        R.text(x + 2 * CHAR_W, y, page .. "/" .. pages, PAL.t160, 1, 62)
+        R.text(x + w - CHAR_W, y, ">", canNext and (nextHit and PAL.white or PAL.t220) or PAL.gray75, 1, 62)
+        return canPrev and prevHit, canNext and nextHit
+    end
+
+    -- ════════════════════════════════════════════════════════════════════════
+    -- MODEL (same data as the source script's refreshUI)
+    -- ════════════════════════════════════════════════════════════════════════
+    function R.kind()
+        if R.tab == TAB_CHARMS then return "charm" end
+        if R.tab == TAB_FINISHERS then return "finisher" end
+        return nil
+    end
+
+    function R.catName()
+        return SKIN_CATS[R.scat] or "All"
+    end
+
+    local function computeModel()
+        S.uiDirty = false
+        UI.tipName = nil
+        R.pv = nil
+        R.str.status = wrap(S.status or "", 80, 2)
+        R.str.ok = S.statusOk
+
+        if R.tab == TAB_SPOOF then
+            UI.wlist, UI.slist = {}, {}
+            if SP then
+                local SS = SP.state
+                R.spoof = {
+                    enabled = SS.enabled == true,
+                    input = table.find(CONTROLS, SS.input) or 1,
+                    badge = SS.badge == true,
+                    level = SS.edit == "level" and (SS.buffer .. "|") or (SS.level ~= "" and SS.level or "(original)"),
+                    streak = SS.edit == "streak" and (SS.buffer .. "|") or (SS.streak ~= "" and SS.streak or "(original)"),
+                    editLevel = SS.edit == "level",
+                    editStreak = SS.edit == "streak",
+                }
+            end
+            return
+        end
+        if R.tab == TAB_RANKS then
+            UI.wlist, UI.slist = {}, {}
+            return
+        end
+
+        local kind = R.kind()
+        local desired = kind and S.cos.desired[kind] or S.desired
+        local cat = R.catName()
+        UI.cat = cat
+        local wsrc = kind and S.cos.lists[kind] or S.weapons
+        local wl
+        local wkey = tostring(kind) .. "|" .. cat
+        if not UI.sortApplied and UI._wlCache and UI._wlCache.key == wkey and UI._wlCache.src == wsrc then
+            wl = UI._wlCache.list
+            if kind then wl = S.cos.lists[kind] end
+        else
+            if kind then
+                wl = S.cos.lists[kind]
+            else
+                wl = {}
+                for i = 1, #S.weapons do
+                    local w = S.weapons[i]
+                    local c = CATEGORY[w] or "Utility"
+                    if cat == "All" or c == cat then wl[#wl + 1] = w end
+                end
+            end
+            if not UI.sortApplied then UI._wlCache = { key = wkey, src = wsrc, list = wl } end
+        end
+        if not kind and UI.sortApplied then
+            local ord = {}
+            for i = 1, #wl do ord[wl[i]] = i end
+            table.sort(wl, function(a, b)
+                local da, db = S.desired[a] ~= nil, S.desired[b] ~= nil
+                if da ~= db then return da end
+                return (ord[a] or 0) < (ord[b] or 0)
+            end)
+        end
+        local prev = UI._wsel
+        local sel = prev and table.find(wl, prev) and prev or wl[1]
+        UI._wsel = sel
+        UI.wsel = sel
+        R.wsel = sel
+        UI.wlist = wl
+        local wpages = math.max(1, math.ceil(#wl / N_ROWS))
+        UI.wPages = wpages
+        R.wpages = wpages
+        R.wpage = math.clamp(R.wpage, 1, wpages)
+        UI.wpage = R.wpage
+
+        local sl = {}
+        if sel then
+            local lref = kind and S.cos.lists[kind] or S.skinsByWeapon[sel]
+            local dselNow = kind and S.cos.desired[kind][sel] or S.desired[sel]
+            local skey = tostring(sel) .. "|" .. tostring(kind) .. "|" .. X.query .. "|" .. (X.favOnly and 1 or 0) .. "|" .. (X.favVer or 0) .. "|" .. tostring(dselNow)
+            if UI._slCache and UI._slCache.key == skey and UI._slCache.src == lref then
+                sl = UI._slCache.list
+            else
+                sl = X.visibleSkins(sel, kind)
+                UI._slCache = { key = skey, src = lref, list = sl }
+            end
+        end
+        local spages = math.max(1, math.ceil(#sl / N_ROWS))
+        UI.sPages = spages
+        R.spages = spages
+        R.spage = math.clamp(R.spage, 1, spages)
+        UI.spage = R.spage
+        UI.slist = sl
+
+        -- Pane header labels: plain weapon/kind on the left, skin/kind on the right
+        R.str.leftHead = kind or "weapon"
+        R.str.rightHead = kind or "skin"
+
+        -- Left rows: role names + on/wait marks
+        for i = 1, N_ROWS do
+            local r = R.lrows[i]
+            if not r then r = {} R.lrows[i] = r end
+            local w = wl[(R.wpage - 1) * N_ROWS + i]
+            r.name = w
+            r.selected = w ~= nil and w == sel
+            r.mark, r.markCol = "", nil
+            if w then
+                local d = desired[w]
+                if d then
+                    local on
+                    if kind then
+                        local rec = S.cos.applied[kind][w]
+                        on = rec ~= nil and rec.to == d
+                    else
+                        local ap = S.applied[w]
+                        on = ap and ap.skin == d
+                    end
+                    r.mark = on and "on" or "wait"
+                    r.markCol = on and PAL.accent or PAL.warn
+                end
+            end
+        end
+
+        -- Right rows: shows-as names + status marks
+        local dsel = sel and (kind and S.cos.desired[kind][sel] or S.desired[sel]) or nil
+        for i = 1, N_ROWS do
+            local r = R.rrows[i]
+            if not r then r = {} R.rrows[i] = r end
+            local s = sl[(R.spage - 1) * N_ROWS + i]
+            r.name = s
+            local chosen = s ~= nil and ((s == "(default)" and dsel == nil) or s == dsel)
+            r.selected = chosen
+            r.mark, r.markCol = "", nil
+            if s then
+                if s ~= "(default)" and s == dsel then
+                    if kind then
+                        local rec = sel and S.cos.applied[kind][sel]
+                        if rec and rec.to == s then
+                            r.mark = "on"
+                            r.markCol = PAL.accent
+                        else
+                            r.mark = "wait"
+                            r.markCol = PAL.warn
+                        end
+                    else
+                        local ap = sel and S.applied[sel]
+                        local ov = sel and S.over[sel]
+                        if ap and ap.skin == s then
+                            if ov and ov.skin == s then
+                                r.mark = "on"
+                                r.markCol = PAL.accent
+                            else
+                                r.mark = "model only"
+                                r.markCol = PAL.warn
+                            end
+                        else
+                            r.mark = "wait"
+                            r.markCol = PAL.warn
+                        end
+                    end
+                elseif not kind and s ~= "(default)" and sel and S.equipped[sel] == s then
+                    r.mark = "equipped"
+                    r.markCol = PAL.t150
+                end
+            end
+        end
+        R.pv = pvPlan()
+    end
+
+    local function snapshotSpoof()
+        if not SP then return "" end
+        local ss = SP.state
+        return table.concat({
+            tostring(ss.status), tostring(ss.enabled), tostring(ss.input), tostring(ss.sent),
+            tostring(ss.edit), tostring(ss.buffer), tostring(ss.level), tostring(ss.streak), tostring(ss.badge),
+            tostring(SP.isFailed("level")), tostring(SP.isFailed("streak")),
+            tostring(SP.isHeld("level")), tostring(SP.isHeld("streak")),
+        }, "|")
+    end
+    R._spKey = ""
+
+    -- ════════════════════════════════════════════════════════════════════════
+    -- ACTIONS
+    -- ════════════════════════════════════════════════════════════════════════
+    local function clickLeftRow(i)
+        local r = R.lrows[i]
+        if not r or not r.name then return end
+        UI._wsel = r.name
+        R.wsel = r.name
+        R.spage = 1
+        S.uiDirty = true
+    end
+
+    local function clickRightRow(i)
+        local r = R.rrows[i]
+        local s = r and r.name
+        local sel = R.wsel
+        if not s or not sel then return end
+        if s ~= "(default)" and (iskeypressed(0x10) == true or iskeypressed(0xA0) == true or iskeypressed(0xA1) == true) then
+            pcall(setclipboard, s)
+            setStatus(true, "copied: %s", s)
+            return
+        end
+        local kind = R.kind()
+        if kind then pickCos(kind, sel, s) else pick(sel, s) end
+        S.uiDirty = true
+    end
+
+    local function restoreSelected()
+        local sel = R.wsel
+        if not sel then
+            setStatus(true, "nothing selected")
+            S.uiDirty = true
+            return
+        end
+        local kind = R.kind()
+        if kind then pickCos(kind, sel, "(default)") else pick(sel, "(default)") end
+        S.uiDirty = true
+    end
+
+    -- Status strip: square violet accent bullet + up to 2 lines of wrapped status text.
+    local function drawStatus()
+        local st = R.str
+        local lines = st.status or {}
+        local c = st.ok == false and PAL.bad or PAL.accent
+        R.rect(12, STATUS_Y + 5, 5, 5, c, 1, 61)
+        for i = 1, 2 do
+            if lines[i] and lines[i] ~= "" then
+                R.text(24, STATUS_Y + (i - 1) * 15, lines[i], PAL.t220, 1, 63)
+            end
+        end
+    end
+
+    local function drawSearchBox()
+        local q = inputState("search", X.query, SEARCH_MAX)
+        if not X.focus then q.s = X.query end
+        local focused = R.focusInput == "search"
+        local hit = textInput(SEARCH_X, FOOT_Y, SEARCH_W, SEARCH_H, q.s, focused, R.focusCursor, "search ( / )")
+        if R.clicked and hit and not focused then
+            R.focusInput = "search"
+            R.focusCursor = #q.s
+            X.focus = true
+            S.uiDirty = true
+        end
+    end
+
+    -- Pane pagers (inside the pane, top-right): left pages weapons, right pages skins.
+    local function drawValueHeader()
+        local pgY = PANE_Y + 6
+        local lp, ln = pager(LEFT_X + LEFT_W - 11, pgY, R.wpage, R.wpages)
+        if R.clicked and lp then
+            R.wpage -= 1
+            R.spage = 1
+            S.uiDirty = true
+        end
+        if R.clicked and ln then
+            R.wpage += 1
+            R.spage = 1
+            S.uiDirty = true
+        end
+        local rp, rn = pager(RIGHT_X + RIGHT_W - 11, pgY, R.spage, R.spages)
+        if R.clicked and rp then
+            R.spage -= 1
+            S.uiDirty = true
+        end
+        if R.clicked and rn then
+            R.spage += 1
+            S.uiDirty = true
+        end
+    end
+
+    local function drawValueList()
+        local lx, lw = LEFT_X + 5, LEFT_W - 10
+        local rx, rw = RIGHT_X + 5, RIGHT_W - 10
+        for i = 1, N_ROWS do
+            local y = math.floor(ROWS_TOP + (i - 1) * ROW_STEP)
+            local lr = R.lrows[i]
+            local lhit = listRow(lx, y, lw, lr and lr.name or "", lr and lr.mark or "", lr and lr.markCol, lr and lr.selected, not (lr and lr.name))
+            if lhit and R.clicked then clickLeftRow(i) end
+            local rr = R.rrows[i]
+            local rhit = listRow(rx, y, rw, rr and rr.name or "", rr and rr.mark or "", rr and rr.markCol, rr and rr.selected, not (rr and rr.name))
+            if rhit and R.clicked then clickRightRow(i) end
+        end
+    end
+
+    -- ════════════════════════════════════════════════════════════════════════
+    -- BODIES (green geometry/labels, Purrly Saviour square flat skin)
+    -- ════════════════════════════════════════════════════════════════════════
+    local function drawListBody()
+        paneBox(LEFT_X, PANE_Y, LEFT_W, PANE_H, R.str.leftHead or "weapon")
+        paneBox(RIGHT_X, PANE_Y, RIGHT_W, PANE_H, R.str.rightHead or "skin")
+        drawValueHeader()
+        drawValueList()
+        pvDraw()
+    end
+
+    -- ── Spoof body ────────────────────────────────────────────────────────────
+    local function drawSpoofBody()
+        paneBox(FULL_X, PANE_Y, FULL_W, PANE_H, "spoof")
+        local sp = R.spoof
+        if not sp then
+            R.text(24, 88, "spoof backend not ready", PAL.t160, 1, 63)
+            return
+        end
+        local lx = 24
+        local cx = FULL_X + FULL_W - 10 - BOX_W
+        local cw = BOX_W
+
+        -- Row 1: Input (combo box), vertically centred with its label
+        local cid = "sp_input"
+        local open = R.curCombo == cid
+        R.text(lx, 88, "input (sent to server)", PAL.t220, 1, 63)
+        if comboBox(cx, 84, CONTROLS, sp.input, open) and R.clicked then
+            if open then
+                R.popup = nil
+                R.curCombo = nil
+            else
+                R.curCombo = cid
+                R.popup = { id = cid, bx = cx, by = 84, x = cx, y = 84, opts = CONTROLS, sel = sp.input }
+            end
+        end
+
+        -- Row 2: Enabled checkbox
+        local en = checkbox(cx, 120, "spoof on", sp.enabled)
+        if R.clicked and en ~= sp.enabled and SP then
+            pcall(SP.setEnabled, en)
+            S.uiDirty = true
+        end
+
+        -- Row 3: verified badge checkbox (Player::HasVerifiedBadge byte, local only)
+        local bd0 = sp.badge == true
+        local bd = checkbox(cx, 148, "verified badge", bd0)
+        if R.clicked and bd ~= bd0 then
+            if SP and type(SP.setBadge) == "function" then pcall(SP.setBadge, bd) end
+            S.uiDirty = true
+        end
+
+        -- Rows 4/5: Level / Streak (local-only) edit boxes
+        local function statRow(label, key, value, editing, y)
+            R.text(lx, y + 4, label, PAL.t220, 1, 63)
+            local hit = R.hit(cx, y, cw, 20)
+            R.rect(cx, y, cw, 20, PAL.field, 1, 60)
+            R.out(cx, y, cw, 20, editing and PAL.accent or (hit and PAL.gray80 or PAL.gray60), 1, 61, 1)
+            local fail = SP and SP.isFailed(key)
+            local col = fail and PAL.bad or (editing and PAL.accentHi or PAL.white)
+            R.text(cx + 8, y + 4, fit(value, cw - 16), col, 1, 64)
+            if hit and R.clicked then
+                if SP then
+                    if editing then
+                        pcall(SP.commitEdit)
+                    else
+                        pcall(SP.clickRow, key == "level" and 3 or 4)
+                    end
+                end
                 S.uiDirty = true
+            end
+        end
+        statRow("level (local only)", "level", sp.level, sp.editLevel, 176)
+        statRow("streak (local only)", "streak", sp.streak, sp.editStreak, 208)
+
+        R.rect(lx, 240, FULL_W - 28, 1, PAL.hair, 1, 56)
+        R.text(lx, 248, "hybrid mode for server input. badge/level/streak are local only.", PAL.t160, 1, 63)
+        R.text(lx, 267, "enter saves    esc cancels    violet = applied, amber = waiting", PAL.t150, 1, 63)
+        local ss = SP and SP.state or {}
+        local stxt = "spoof: " .. tostring(ss.status or "")
+        R.text(lx, 292, fit(stxt, FULL_W - 28), ((ss.enabled or ss.badge) and PAL.accentHi or PAL.t220), 1, 63)
+    end
+
+    -- ── Settings body ─────────────────────────────────────────────────────────
+    local function drawSettingsBody()
+        paneBox(FULL_X, PANE_Y, FULL_W, PANE_H, "settings")
+        local lx = 24
+        local y = 96
+        local before, v
+
+        before = CFG.allowMisfit ~= false
+        v = checkbox(lx, y, "allow misfit (apply when model lookup fails)", before)
+        if R.clicked and v ~= before then CFG.allowMisfit = v S.uiDirty = true end
+        y += 26
+        before = CFG.startOpen ~= false
+        v = checkbox(lx, y, "start open (menu visible on load)", before)
+        if R.clicked and v ~= before then CFG.startOpen = v S.uiDirty = true end
+        y += 26
+        before = UI.sortApplied == true
+        v = checkbox(lx, y, "sort picked first", before)
+        if R.clicked and v ~= before then UI.sortApplied = v S.uiDirty = true saveUI() end
+        y += 26
+        before = X.favOnly == true
+        v = checkbox(lx, y, "favorites only", before)
+        if R.clicked and v ~= before then X.favOnly = v S.uiDirty = true end
+        y += 32
+
+        R.text(lx, y + 4, "menu key", PAL.t220, 1, 63)
+        local kl = R.capturing and "..." or keyLabel(CFG.toggleKey)
+        if keybindButton(lx + 10 * CHAR_W, y, kl) and R.clicked and not R.capturing then
+            startCapture()
+        end
+        y += 34
+
+        local nfav = 0
+        for _ in pairs(X.favs) do nfav += 1 end
+        R.text(lx, y + 4, "favorites saved: " .. nfav, PAL.t220, 1, 63)
+        if button(lx + 20 * CHAR_W, y, 112, 21, "clear favorites", true) and R.clicked then
+            for k in pairs(X.favs) do X.favs[k] = nil end
+            X.favVer += 1
+            X.saveFavs()
+            S.uiDirty = true
+            setStatus(true, "favorites cleared")
+        end
+        y += 34
+
+        R.rect(lx, y - 4, FULL_W - 28, 1, PAL.hair, 1, 56)
+        R.text(lx, y + 4, fit("right-click a skin row to star/unstar it.  / focuses search.", FULL_W - 28), PAL.t160, 1, 63)
+        y += 18
+        R.text(lx, y + 4, fit("files: " .. CFG.dir .. "/  (ui.txt, ranks.txt, favorites.txt)", FULL_W - 28), PAL.t150, 1, 63)
+    end
+
+    -- ════════════════════════════════════════════════════════════════════════
+    -- RANK VISUALIZER (getvexor.fyi offsets → GuiObject.Visible byte on rank icons)
+    -- ════════════════════════════════════════════════════════════════════════
+    local function rankFetch()
+        local rk = R.rank
+        if rk.fetching then return end
+        rk.fetching = true
+        rk.fetchErr = nil
+        local function work()
+            if type(httpget) ~= "function" then
+                rk.offset, rk.offsetSrc, rk.fetchErr = RANK_DEFAULT_OFFSET, "default", "httpget unavailable"
+            else
+                local ok, res = pcall(function()
+                    local raw = httpget(RANK_URL)
+                    if type(raw) ~= "string" or raw == "" then error("empty response") end
+                    local hs = game:GetService("HttpService")
+                    local dec = hs:JSONDecode(raw)
+                    local v = dec and dec.Offsets and dec.Offsets.GuiObject and dec.Offsets.GuiObject.Visible
+                    if type(v) ~= "number" then error("Offsets.GuiObject.Visible missing") end
+                    return v
+                end)
+                if ok and type(res) == "number" and res > 0 and res < 0x10000 then
+                    rk.offset = math.floor(res)
+                    rk.offsetSrc = "getvexor.fyi"
+                else
+                    rk.offset = RANK_DEFAULT_OFFSET
+                    rk.offsetSrc = "default"
+                    rk.fetchErr = ok and "bad offset value" or tostring(res)
+                end
+            end
+            rk.fetching = false
+            rk.fetchedAt = os.clock()
+            rk.tried = true
+            if R.tab == TAB_RANKS and rk.enabled then
+                if rk.fetchErr then
+                    pcall(setStatus, false, "offsets fetch failed - using default %d", rk.offset)
+                elseif rk.offsetSrc == "getvexor.fyi" then
+                    pcall(setStatus, true, "getvexor offsets loaded: visible = %d", rk.offset)
+                end
+            end
+            S.uiDirty = true
+        end
+        if type(task) == "table" and type(task.spawn) == "function" then
+            task.spawn(function()
+                local ok, err = pcall(work)
+                if not ok then
+                    rk.fetching = false
+                    rk.tried = true
+                    rk.fetchedAt = os.clock() - 540 -- retry in ~60s instead of 10 min
+                    rk.offset = RANK_DEFAULT_OFFSET
+                    rk.offsetSrc = "default"
+                    rk.fetchErr = tostring(err)
+                    if R.tab == TAB_RANKS and rk.enabled then
+                        pcall(setStatus, false, "offsets fetch failed - using default %d", rk.offset)
+                    end
+                    S.uiDirty = true
+                end
+            end)
+        else
+            local ok = pcall(work)
+            if not ok then rk.fetching = false rk.tried = true rk.fetchErr = "fetch crashed" end
+        end
+    end
+
+    local function rankFc(o, n)
+        if not o then return nil end
+        local ok, c = pcall(function() return o:FindFirstChild(n) end)
+        if ok then return c end
+        return nil
+    end
+
+    local function rankChain(o, ...)
+        local n = select("#", ...)
+        for i = 1, n do
+            o = rankFc(o, (select(i, ...)))
+            if not o then return nil end
+        end
+        return o
+    end
+
+    local function rankReveal(obj, rk)
+        if not obj then return end
+        local okA, base = pcall(function() return obj.Address end)
+        if not okA or type(base) ~= "number" or base <= 0 then return end
+        local target = base + rk.offset
+        rk.seen += 1
+        local okR, b = pcall(memory_read, "byte", target)
+        if okR and b == 0 then
+            local okW = pcall(memory_write, "byte", target, 1)
+            if okW then rk.written += 1 end
+        end
+    end
+
+    local function rankVisibleStep(now)
+        local rk = R.rank
+        rk.lastAt = now
+        if type(memory_read) ~= "function" or type(memory_write) ~= "function" then
+            rk.lastErr = "memory api unavailable"
+            return
+        end
+        rk.seen, rk.written, rk.inDuel, rk.lastErr = 0, 0, false, nil
+        rk.steps += 1
+        local okrun = pcall(function()
+            local lp = Players and Players.LocalPlayer
+            if not lp then rk.lastErr = "no local player" return end
+            local mf = rankChain(lp, "PlayerGui", "MainGui", "MainFrame")
+            if not mf then return end
+            local di = rankChain(mf, "DuelInterfaces", "DuelInterface")
+            if not di then return end
+            rk.inDuel = true
+
+            -- Top bar: teammates rank icon (hidden until the duel starts)
+            pcall(function()
+                local teams = rankChain(di, "Top", "Scores", "Teams")
+                if not teams then return end
+                local sides = { rankFc(teams, "Right"), rankFc(teams, "Left") }
+                for i = 1, 2 do
+                    local slot = sides[i] and rankFc(sides[i], "DuelScoresTeamSlot")
+                    local rankIcon = slot and rankChain(slot, "Container", "Teammates", "TeammateSlot", "Container", "Rank")
+                    rankReveal(rankIcon, rk)
+                end
+            end)
+
+            -- Scoreboard: every player slot's rank icon
+            pcall(function()
+                local list = rankChain(di, "Scoreboard", "Container", "Players", "List", "Container")
+                if not list then return end
+                local kids = list:GetChildren()
+                for i = 1, #kids do
+                    local slot = kids[i]
+                    if slot.Name == "ScoreboardPlayerSlot" then
+                        pcall(function()
+                            local rc = rankFc(slot, "RankContainer")
+                            rankReveal(rc and rankFc(rc, "RankIcon"), rk)
+                        end)
+                    end
+                end
+            end)
+        end)
+        if not okrun then rk.lastErr = "walk error" end
+    end
+
+    function R.rankStep(now)
+        local rk = R.rank
+        if not rk.enabled then return end
+        if rk.fetching then return end
+        if not rk.tried or (now - (rk.fetchedAt or 0)) > 600 then
+            rankFetch()
+        end
+        if now - (rk.lastAt or 0) >= 0.22 then
+            rankVisibleStep(now)
+        end
+    end
+
+    local function drawRanksBody()
+        local rk = R.rank
+        paneBox(FULL_X, PANE_Y, FULL_W, PANE_H, "rank visualizer")
+        local lx = 24
+
+        local on = checkbox(lx, 98, "reveal hidden rank icons", rk.enabled)
+        if R.clicked and on ~= rk.enabled then
+            rk.enabled = on
+            if on then
+                rk.tried = false
+                rk.fetchedAt = 0
+                rk.lastAt = 0
+                rk.fetchErr = nil
+                setStatus(true, "rank visualizer on - fetching offsets...")
+            else
+                setStatus(true, "rank visualizer off")
+            end
+            saveRanks()
+            S.uiDirty = true
+        end
+
+        local src = rk.offsetSrc == "getvexor.fyi" and "getvexor.fyi" or "built-in default"
+        R.text(lx, 130, "visible offset: guiobject.visible = " .. rk.offset .. " (" .. src .. ")", PAL.t220, 1, 63)
+
+        local fetchTxt
+        if rk.fetching then
+            fetchTxt = "fetching getvexor.fyi/offsets.json..."
+        elseif rk.fetchErr then
+            fetchTxt = "offsets fetch failed (" .. rk.fetchErr .. ") - using default " .. RANK_DEFAULT_OFFSET
+        elseif rk.offsetSrc == "getvexor.fyi" then
+            fetchTxt = "offsets loaded from getvexor.fyi - refreshed every 10 min"
+        else
+            fetchTxt = "offsets not loaded yet - toggle on to fetch"
+        end
+        R.text(lx, 148, fit(fetchTxt, FULL_W - 28), rk.fetchErr and PAL.warn or PAL.t160, 1, 63)
+
+        local duel = rk.inDuel and "in duel ui" or "waiting for duel ui"
+        local stats = "seen " .. rk.seen .. " icon(s), wrote " .. rk.written .. ", ticks " .. rk.steps
+        R.text(lx, 166, fit(duel .. "    " .. stats, FULL_W - 28), rk.inDuel and PAL.t220 or PAL.t150, 1, 63)
+
+        R.rect(lx, 190, FULL_W - 28, 1, PAL.hair, 1, 56)
+        R.text(lx, 202, "what it does", PAL.accentHi, 1, 63)
+        R.text(lx, 218, "1. fetches getvexor.fyi/offsets.json for the visible field offset", PAL.t220, 1, 63)
+        R.text(lx, 234, "2. every 0.25s walks the duel interface and scoreboard slots", PAL.t220, 1, 63)
+        R.text(lx, 250, "3. any rank icon whose visible byte is 0 is written to 1", PAL.t220, 1, 63)
+        R.text(lx, 270, "covers the top-team rank badge and every scoreboard player slot.", PAL.t160, 1, 63)
+
+        if button(lx, 294, tw("refetch offsets") + 24, 21, "refetch offsets", true) and R.clicked then
+            rk.tried = false
+            rk.fetchedAt = 0
+            rk.fetchErr = nil
+            setStatus(true, "refetching offsets...")
+            S.uiDirty = true
+        end
+        if rk.lastErr then
+            R.text(lx + 140, 298, fit("last error: " .. rk.lastErr, FULL_W - 28 - 140), PAL.bad, 1, 63)
+        end
+    end
+
+    -- ════════════════════════════════════════════════════════════════════════
+    -- MAIN MENU (window-local coordinates; 600x443; Purrly Saviour square look)
+    -- ════════════════════════════════════════════════════════════════════════
+    local dragging = false
+    local dragDX, dragDY = 0, 0
+
+    local function drawMenu(dt)
+        R.ox = math.floor(UI.x + 0.5)
+        R.oy = math.floor(UI.y + R.menuYOff + 0.5)
+        R.rel = true
+        R.gA = R.alpha
+
+        -- Dropdown modal routing: an open popup owns this frame's click and hover, so
+        -- nothing underneath it fires while choosing an option.
+        local popupWasOpen = R.popup ~= nil
+        local popupClick = R.clicked == true
+        if popupWasOpen then R.clicked = false end
+        R.modal = popupWasOpen
+
+        -- Preview wing is only for the list tabs; hide the pooled image elsewhere.
+        if not R.pv then pvHide() end
+
+        -- Purrly halo: whitish-lavender bloom of stacked 1px square outlines around the window
+        for i = 1, 22 do
+            local f = i / 22
+            R.out(-i, -i, WIN_W + i * 2, WIN_H + i * 2, R.glow(f), 0.86 * (1 - f) * (1 - f) * (1 - f) + 0.018, 40, 1)
+        end
+        R.out(-1, -1, WIN_W + 2, WIN_H + 2, PAL.accentHi, 0.82, 41, 1)
+
+        -- Window: dark outer contour, 1px grey border, flat charcoal surface — square corners
+        R.rect(-1, -1, WIN_W + 2, WIN_H + 2, PAL.black, 1, 46)
+        R.rect(0, 0, WIN_W, WIN_H, PAL.gray60, 1, 47)
+        R.rect(1, 1, WIN_W - 2, WIN_H - 2, PAL.surface, 1, 48)
+
+        -- Title in the top strip: "rivals" white + "skinchanger" violet (crisp pixel font)
+        R.text(12, TITLE_Y, "rivals", PAL.white, 1, 54)
+        R.text(12 + 7 * CHAR_W, TITLE_Y, "skinchanger", PAL.accentHi, 1, 54)
+
+        -- Purrly tab strip: full-width outlined inset bar, lowercase tabs packed left;
+        -- active tab = flat violet-tinted chip with a violet outline (square).
+        R.rect(TB_X, TB_Y, TB_W, TB_H, PAL.inset, 1, 53)
+        R.out(TB_X, TB_Y, TB_W, TB_H, PAL.gray60, 1, 54, 1)
+        local gap = 6
+        local cur = TB_X + 10
+        local labelY = TB_Y + 5
+        for i = 1, #TABS do
+            local label = TABS[i]
+            local act = R.tab == i
+            local w = tw(label)
+            local chipW = w + 14
+            local hit = R.hit(cur - 7, TB_Y + 2, chipW, TB_H - 4)
+            if act then
+                R.rect(cur - 7, TB_Y + 2, chipW, TB_H - 4, PAL.accentBg, 1, 55)
+                R.out(cur - 7, TB_Y + 2, chipW, TB_H - 4, PAL.accent, 1, 56, 1)
+            elseif hit then
+                R.rect(cur - 7, TB_Y + 2, chipW, TB_H - 4, PAL.rowHover, 1, 55)
+            end
+            local col = act and PAL.accentHi or (hit and PAL.white or PAL.t120)
+            R.text(cur, labelY, label, col, 1, 57)
+            if R.clicked and hit and not act then
+                local wasSpoof = R.tab == TAB_SPOOF
+                local beforeKind = R.kind()
+                R.tab = i
+                if wasSpoof and i ~= TAB_SPOOF and SP then SP.commitEdit() end
+                if i == TAB_SPOOF or i == TAB_SETTINGS then
+                    if R.focusInput then
+                        R.focusInput = nil
+                        X.focus = false
+                    end
+                    R.popup = nil
+                    R.curCombo = nil
+                end
+                if R.kind() ~= beforeKind then
+                    UI._wsel = nil
+                    R.wpage, R.spage = 1, 1
+                end
+                computeModel()
                 saveUI()
             end
-            local mdown = ismouse1pressed() == true
-            local mdown2 = ismouse2pressed() == true
-            local hover = nil
+            cur += chipW + gap
+        end
 
-            if UI.open and active then
-                local now = os.clock()
-                if now - vAt > 1 then
-                    vAt = now
-                    local cam = workspace.CurrentCamera
-                    local vs = cam and cam.ViewportSize
-                    if vs then vx, vy = vs.X, vs.Y end
+        -- Purrly sub-tab row: flat lowercase categories; active = violet text + 2px underline
+        if R.tab == TAB_SKINS or R.tab == TAB_CHARMS or R.tab == TAB_FINISHERS then
+            local sx = 12
+            for i = 1, #SKIN_CATS do
+                local label = string.lower(SKIN_CATS[i])
+                local w = tw(label)
+                local act = R.scat == i
+                local hit = R.hit(sx - 4, CAT_Y - 5, w + 8, 20)
+                local col = act and PAL.accentHi or (hit and PAL.white or PAL.t120)
+                R.text(sx, CAT_Y, label, col, 1, 55)
+                if act then
+                    R.rect(sx, CAT_Y + 13, w, 2, PAL.accent, 1, 56)
                 end
-                local mx, my = mouse.X or 0, mouse.Y or 0
-                local locked = math.abs(mx - vx / 2) < 1.5 and math.abs(my - vy / 2) < 1.5
-                local lx, ly = mx - UI.x, my - UI.y
-
-                if not locked and not dragging then
-                    local spoofMode = UI.cat == "Spoof"
-                    for i = 1, #UI.buttons do
-                        local b = UI.buttons[i]
-                        local usable = (b.isSpoof and spoofMode) or (not b.isSpoof and (not spoofMode or b.shared))
-                        if usable and b.on and lx >= b.rx and lx < b.rx + b.w and ly >= b.ry and ly < b.ry + b.h then
-                            hover = b
-                            break
-                        end
-                    end
-                end
-
-                local shiftDown = iskeypressed(0x10) == true or iskeypressed(0xA0) == true or iskeypressed(0xA1) == true
-                if UI.cat ~= "Spoof" and not X.focus and edge(0xBF) then
-                    X.focus = true
+                if R.clicked and hit and not act then
+                    R.scat = i
+                    R.wpage, R.spage = 1, 1
                     S.uiDirty = true
                 end
-                if UI.cat ~= "Spoof" and X.focus then
-                    local before = X.query
-                    local function typeCh(ch)
-                        if #X.query < SEARCH_MAX then X.query = X.query .. ch end
-                    end
-                    for vk = 0x41, 0x5A do
-                        if edge(vk) then typeCh(string.char(vk + (shiftDown and 0 or 32))) end
-                    end
-                    local digits = "1234567890"
-                    local symbols = "!@#$%^&*()"
-                    for vk = 0x30, 0x39 do
-                        if edge(vk) then
-                            local d = vk - 0x30 + 1
-                            typeCh(shiftDown and string.sub(symbols, d, d) or string.sub(digits, d, d))
-                        end
-                    end
-                    local punct = {
-                        { 0xBD, "-", "_" }, { 0xBB, "=", "+" }, { 0xBA, ";", ":" },
-                        { 0xBC, ",", "<" }, { 0xBE, ".", ">" }, { 0xBF, "/", "?" },
-                        { 0xDB, "[", "{" }, { 0xDD, "]", "}" }, { 0xDE, "'", '"' },
-                    }
-                    for i = 1, #punct do
-                        if edge(punct[i][1]) then typeCh(shiftDown and punct[i][3] or punct[i][2]) end
-                    end
-                    if edge(0x20) and X.query ~= "" then typeCh(" ") end
-                    if edge(0x08) and #X.query > 0 then X.query = string.sub(X.query, 1, -2) end
-                    if edge(0x0D) or edge(0x1B) then
-                        X.focus = false
-                        S.uiDirty = true
-                    end
-                    if X.query ~= before then
-                        UI.spage = 1
-                        UI.kbSkin = 1
-                        UI.kbShow = true
-                        S.uiDirty = true
-                    end
-                end
-
-                if not X.focus and not locked and not UI.capturing then
-                    if UI.cat == "Spoof" then
-                        if SP then SP.keyInput() end
-                    else
-                    if edge(0x09) then
-                        UI.kbFocus = UI.kbFocus == "skin" and "weapon" or "skin"
-                        UI.kbShow = true S.uiDirty = true
-                    end
-                    local function kbPage(which, dir)
-                        if which == "w" then
-                            local p = math.clamp(UI.wpage + dir, 1, UI.wPages)
-                            if p ~= UI.wpage then
-                                UI.wpage = p
-                                UI.kbWpn = (p - 1) * UI.rowsVis + 1
-                            end
-                        else
-                            local p = math.clamp(UI.spage + dir, 1, UI.sPages)
-                            if p ~= UI.spage then
-                                UI.spage = p
-                                UI.kbSkin = (p - 1) * UI.rowsVis + 1
-                            end
-                        end
-                        UI.kbShow = true S.uiDirty = true
-                    end
-                    if UI.kbFocus == "weapon" then
-                        if edge(0x28) and UI.kbWpn < #UI.wlist then
-                            UI.kbWpn += 1
-                            UI.wpage = math.floor((UI.kbWpn - 1) / UI.rowsVis) + 1
-                            UI.kbShow = true S.uiDirty = true
-                        elseif edge(0x26) and UI.kbWpn > 1 then
-                            UI.kbWpn -= 1
-                            UI.wpage = math.floor((UI.kbWpn - 1) / UI.rowsVis) + 1
-                            UI.kbShow = true S.uiDirty = true
-                        elseif edge(0x21) then kbPage("w", -1)
-                        elseif edge(0x22) then kbPage("w", 1)
-                        elseif edge(0x24) then UI.kbWpn = 1 UI.wpage = 1 UI.kbShow = true S.uiDirty = true
-                        elseif edge(0x23) then
-                            UI.kbWpn = #UI.wlist
-                            UI.wpage = math.floor((UI.kbWpn - 1) / UI.rowsVis) + 1
-                            UI.kbShow = true S.uiDirty = true
-                        elseif edge(0x0D) then
-                            local w = UI.wlist[UI.kbWpn]
-                            if w then
-                                UI.wsel = w
-                                UI.spage = 1
-                                UI.kbFocus = "skin"
-                                local want = uiKind() and S.cos.desired[uiKind()][w] or S.desired[w]
-                                local sl2 = X.visibleSkins(w, uiKind())
-                                UI.kbSkin = 1
-                                for i = 1, #sl2 do if sl2[i] == want then UI.kbSkin = i break end end
-                                UI.kbShow = true S.uiDirty = true
-                            end
-                        end
-                    else
-                        if edge(0x28) and UI.kbSkin < #UI.slist then
-                            UI.kbSkin += 1
-                            UI.spage = math.floor((UI.kbSkin - 1) / UI.rowsVis) + 1
-                            UI.kbShow = true S.uiDirty = true
-                        elseif edge(0x26) and UI.kbSkin > 1 then
-                            UI.kbSkin -= 1
-                            UI.spage = math.floor((UI.kbSkin - 1) / UI.rowsVis) + 1
-                            UI.kbShow = true S.uiDirty = true
-                        elseif edge(0x21) then kbPage("s", -1)
-                        elseif edge(0x22) then kbPage("s", 1)
-                        elseif edge(0x24) then UI.kbSkin = 1 UI.spage = 1 UI.kbShow = true S.uiDirty = true
-                        elseif edge(0x23) then
-                            UI.kbSkin = #UI.slist
-                            UI.spage = math.floor((UI.kbSkin - 1) / UI.rowsVis) + 1
-                            UI.kbShow = true S.uiDirty = true
-                        elseif edge(0x0D) and UI.kbShow and UI.wsel then
-                            local s = UI.slist[UI.kbSkin]
-                            if s then UI.kbFollow = s choose(UI.wsel, s, false) S.uiDirty = true end
-                        end
-                    end
-                    end
-                end
-
-                if mdown and not prevDown and not locked then
-                    if X.focus and hover ~= UI.search then
-                        X.focus = false
-                        S.uiDirty = true
-                    end
-                    if UI.cat == "Spoof" and hover and hover.isSpoof and SP then
-                        SP.clickRow(hover.idx)
-                        S.uiDirty = true
-                    end
-                    local listH = UI.rowsVis * ROW_H
-                    if UI.cat ~= "Spoof" and ly >= LIST_Y and ly < LIST_Y + listH and lx >= LEFT_X + LEFT_W - 8 and lx < LEFT_X + LEFT_W - 1 and UI.wPages > 1 then
-                        UI.scrollDrag = "w"
-                    elseif UI.cat ~= "Spoof" and ly >= LIST_Y and ly < LIST_Y + listH and lx >= RIGHT_X + RIGHT_W - 8 and lx < RIGHT_X + RIGHT_W - 1 and UI.sPages > 1 then
-                        UI.scrollDrag = "s"
-                    elseif lx >= WIN_W - 16 and lx <= WIN_W and ly >= (UI.winH or WIN_H) - 16 and ly <= (UI.winH or WIN_H) then
-                        UI.resizing = true
-                        UI.rszStartY = my
-                        UI.rszStartRows = UI.rowsVis
-                        if os.clock() - (UI._rszLast or -10) < 0.35 then
-                            UI.rowsVis = CFG.rows
-                            UI.rszStartRows = UI.rowsVis
-                            applyResize()
-                            saveUI()
-                        end
-                        UI._rszLast = os.clock()
-                    elseif hover then
-                        hover.fn()
-                    elseif lx >= 0 and lx <= WIN_W and ly >= 0 and ly <= 30 then
-                        dragging = true
-                        dox, doy = lx, ly
-                        UI.dragFast = true
-                        UI.dragStartX, UI.dragStartY = UI.x, UI.y
-                        UI.dragList = {}
-                        local dl = UI.dragList
-                        for i = 1, #UI.items do
-                            local it = UI.items[i]
-                            it._drx, it._dry = it.rx, it.ry
-                            if it.vis and it._px and it._py then
-                                it._dpx, it._dpy = it._px, it._py
-                            else
-                                it._dpx, it._dpy = UI.x + it.rx, UI.y + it.ry
-                            end
-                            dl[#dl + 1] = it
-                        end
-                    end
-                end
-                if dragging then
-                    if mdown and not locked then
-                        local nx, ny = mx - dox, my - doy
-                        -- Keep a grabbable strip of the window on screen so it can never
-                        -- be dragged out of reach.
-                        local vs = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
-                        if vs and vs.X and vs.Y then
-                            nx = math.clamp(nx, 80 - WIN_W, math.max(80 - WIN_W, vs.X - 80))
-                            ny = math.clamp(ny, 0, math.max(0, vs.Y - 50))
-                        end
-                        if nx ~= UI.x or ny ~= UI.y then
-                            UI.x, UI.y = nx, ny
-                            UI.moved = true
-                        end
-                    else
-                        dragging = false
-                        UI.dragFast = false
-                        UI.dragList = nil
-                        UI.flushAt = os.clock() + 0.12
-                        UI.moved = true
-                        saveUI()
-                    end
-                end
-
-                if UI.scrollDrag then
-                    if mdown and not locked then
-                        local listH = UI.rowsVis * ROW_H
-                        local rel = math.clamp((ly - LIST_Y) / listH, 0, 1)
-                        if UI.scrollDrag == "w" and UI.wPages > 1 then
-                            UI.wpage = math.clamp(1 + math.floor(rel * UI.wPages + 0.5), 1, UI.wPages)
-                            UI.kbWpn = (UI.wpage - 1) * UI.rowsVis + 1
-                        elseif UI.scrollDrag == "s" and UI.sPages > 1 then
-                            UI.spage = math.clamp(1 + math.floor(rel * UI.sPages + 0.5), 1, UI.sPages)
-                            UI.kbSkin = (UI.spage - 1) * UI.rowsVis + 1
-                        end
-                        S.uiDirty = true
-                    else
-                        UI.scrollDrag = nil
-                    end
-                end
-
-                if UI.resizing then
-                    if mdown and not locked then
-                        local nr = math.clamp(UI.rszStartRows + math.floor((my - UI.rszStartY) / ROW_H), 8, MAXROWS)
-                        if nr ~= UI.rowsVis then
-                            UI.rowsVis = nr
-                            applyResize()
-                        end
-                    else
-                        UI.resizing = false
-                        saveUI()
-                    end
-                end
-
-                if mdown2 and not prevDown2 and not locked and not UI.scrollDrag and hover and hover.rowKind and hover.fullName then
-                    if hover.rowKind == "s" then
-                        if hover.fullName ~= "(default)" then X.toggleFav(hover.fullName) end
-                    else
-                        choose(hover.fullName, "(default)", false)
-                    end
-                    S.uiDirty = true
-                end
-
-                if UI.tipName then
-                    local tw = #UI.tipName * CHAR_W + 14
-                    local txp, typ = lx + 16, ly + 18
-                    if txp + tw > WIN_W then txp = lx - tw - 8 end
-                    if UI.tipSq.rx ~= txp or UI.tipSq.ry ~= typ then
-                        UI.tipSq.rx, UI.tipSq.ry = txp, typ
-                        UI.tipSq2.rx, UI.tipSq2.ry = txp + 1, typ + 1
-                        UI.tipTx.rx, UI.tipTx.ry = txp + 7, typ + 2
-                        UI.tipSq.placed, UI.tipSq2.placed, UI.tipTx.placed = false, false, false
-                    end
-                    if UI.tipSq.w ~= tw then
-                        UI.tipSq.w, UI.tipSq2.w = tw, tw - 2
-                        UI.tipSq.d.Size = Vector2.new(tw, 18)
-                        UI.tipSq2.d.Size = Vector2.new(tw - 2, 16)
-                    end
-                    setText(UI.tipTx, UI.tipName)
-                    setShow(UI.tipSq, true)
-                    setShow(UI.tipSq2, true)
-                    setShow(UI.tipTx, true)
-                else
-                    setShow(UI.tipSq, false)
-                    setShow(UI.tipSq2, false)
-                    setShow(UI.tipTx, false)
-                end
-
-            else
-                if dragging or UI.dragFast then
-                    dragging = false
-                    UI.dragFast = false
-                    UI.dragList = nil
-                    UI.resizing = false
-                    UI.scrollDrag = nil
-                    UI.moved = true
-                end
+                sx += w + 14
             end
-            prevDown = mdown
-            prevDown2 = mdown2
-            if hover ~= UI.hover then
-                UI.hover = hover
+        end
+
+        -- Body
+        if R.tab == TAB_SKINS or R.tab == TAB_CHARMS or R.tab == TAB_FINISHERS then
+            drawListBody()
+        elseif R.tab == TAB_SPOOF then
+            drawSpoofBody()
+        elseif R.tab == TAB_RANKS then
+            drawRanksBody()
+        elseif R.tab == TAB_SETTINGS then
+            drawSettingsBody()
+        end
+
+        -- Footer (green format): enabled checkbox + search + favs, restore + clear all
+        -- pinned to the right edge; Purrly square controls, primary buttons solid violet.
+        local en = checkbox(12, 374, "enabled", S.enabled == true)
+        if R.clicked and en ~= (S.enabled == true) then
+            S.enabled = en
+            S.uiDirty = true
+        end
+        if R.tab == TAB_SKINS or R.tab == TAB_CHARMS or R.tab == TAB_FINISHERS then
+            drawSearchBox()
+            if button(FAVS_X, FOOT_Y, FAVS_W, 21, "favs", X.favOnly == true) and R.clicked then
+                X.favOnly = not X.favOnly
+                R.spage = 1
                 S.uiDirty = true
             end
-            if UI.cat == "Spoof" and SP then
-                local ss = SP.state
-                local key = table.concat({
-                    tostring(ss.status), tostring(ss.enabled), tostring(ss.input), tostring(ss.sent),
-                    tostring(ss.edit), tostring(ss.buffer), tostring(ss.level), tostring(ss.streak),
-                    tostring(SP.isFailed("level")), tostring(SP.isFailed("streak")),
-                    tostring(SP.isHeld("level")), tostring(SP.isHeld("streak")),
-                }, "|")
-                if key ~= lastSpKey then
-                    lastSpKey = key
-                    S.uiDirty = true
+        end
+        local clearW = tw("clear all") + 20
+        local restoreW = tw("restore") + 20
+        local clearX = RIGHT_EDGE + 1 - clearW
+        local restoreX = clearX - 7 - restoreW
+        if button(restoreX, FOOT_Y, restoreW, 21, "restore", true) and R.clicked then
+            restoreSelected()
+        end
+        if button(clearX, FOOT_Y, clearW, 21, "clear all", true) and R.clicked then
+            clearAll()
+            setStatus(true, "cleared: restoring every skin...")
+            S.uiDirty = true
+        end
+
+        -- Hairline above status strip + status line
+        R.rect(10, DIVIDER_Y, FULL_W, 1, PAL.hair, 1, 56)
+        drawStatus()
+
+        -- Popup on top of the menu (always last). Hover gating off; if the popup was
+        -- already open, only it sees the click, which is then consumed.
+        R.modal = false
+        if R.popup then
+            local p = R.popup
+            R.clicked = popupWasOpen and popupClick
+            drawPopup(p)
+            if R.popupPick then
+                local pick = R.popupPick
+                R.popupPick = nil
+                R.popup = nil
+                R.curCombo = nil
+                if p.id == "sp_input" and SP then
+                    pcall(SP.setInput, CONTROLS[pick])
+                    computeModel()
                 end
             end
+        end
+        if popupWasOpen or R.popup then R.clicked = false end
 
-            if S.uiDirty or os.clock() - refreshAt > (UI.open and 0.5 or 1) then
-                refreshAt = os.clock()
-                refreshUI()
+        -- Window drag: grab the title strip
+        if R.clicked and not R.capturing then
+            local mx, my = R.mx, R.my
+            if mx >= R.ox and mx <= R.ox + WIN_W and my >= R.oy and my <= R.oy + 22 then
+                dragging = true
+                dragDX = mx - UI.x
+                dragDY = my - UI.y
             end
-            if UI.mascot then
-                local t = os.clock()
-                local sprIdx = math.floor(t / XMAS.mascot.period) % #XMAS.mascot.frames + 1
-                if UI.mascot.frame ~= sprIdx then XMAS.applyFrame(sprIdx, t) end
-                XMAS.applyWeather(sprIdx, t)
+        end
+        if dragging then
+            if R.down then
+                local nx = math.floor(R.mx - dragDX)
+                local ny = math.floor(R.my - dragDY)
+                nx = math.clamp(nx, 60 - WIN_W, math.max(60 - WIN_W, R.viewW - 60))
+                ny = math.clamp(ny, 0, math.max(0, R.viewH - 50))
+                if nx ~= UI.x or ny ~= UI.y then
+                    UI.x, UI.y = nx, ny
+                end
+            else
+                dragging = false
+                saveUI()
             end
-            if UI.dragFast then placeUIDrag() else placeUI() end
+        end
+
+        R.rel = false
+        R.gA = 1
     end
 
+    -- ════════════════════════════════════════════════════════════════════════
+    -- FRAME ENTRY: called once per Heartbeat tick from the UI loop
+    -- ════════════════════════════════════════════════════════════════════════
+    function R.frame(dt, mx, my, mdown, m2down, active)
+        local now = os.clock()
+        R.now = now
+        R.mx, R.my = mx, my
+        R.clicked = mdown and not R.down
+        R.clicked2 = m2down and not R.down2
+        R.down, R.down2 = mdown, m2down
+        R.popupPick = nil
+        R.pendingToggle = false
+        R.sframe += 1
+        R.tframe += 1
+        R.sn, R.tn = 0, 0
+        if R.alpha <= 0.01 then pvHide() end
+
+        captureStep()
+        R.rankStep(now)
+
+        if R.capturing or not active then
+            -- Draw only: no widget actions while listening for a key or when Roblox is unfocused
+            R.clicked = false
+            if S.uiDirty then computeModel() end
+            if R.alpha > 0.01 then drawMenu(dt) end
+            flushPools()
+            return
+        end
+
+        -- Keys polled every frame (edges consumed below or by the focused field)
+        local toggl = R.edge(CFG.toggleKey)
+        local idx = {}
+        idx[0x20] = R.edge(0x20)
+        idx[0x08] = R.edge(0x08)
+        idx[0x0D] = R.edge(0x0D)
+        idx[0x1B] = R.edge(0x1B)
+        idx[0xBF] = R.edge(0xBF)
+        for vk = 0x30, 0x39 do idx[vk] = R.edge(vk) end
+        for vk = 0x41, 0x5A do idx[vk] = R.edge(vk) end
+
+        -- Toggle (Insert / bound key)
+        if toggl then R.pendingToggle = true end
+        if R.pendingToggle then
+            R.pendingToggle = false
+            UI.open = not UI.open
+            if not UI.open then
+                if R.focusInput then R.focusInput = nil X.focus = false end
+                R.popup, R.curCombo = nil, nil
+                R.modal = false
+                if SP then SP.cancelEdit() end
+            end
+            saveUI()
+        end
+
+        -- Alpha / menu offset animation (slide 8px while fading)
+        local tgt = UI.open and 1 or 0
+        if R.alpha ~= tgt then
+            local k = math.max(0.05, math.min(1, dt * 14))
+            R.alpha += (tgt - R.alpha) * k
+            if math.abs(tgt - R.alpha) < 0.01 then R.alpha = tgt end
+        end
+        local yTgt = UI.open and 0 or 8
+        R.menuYOff += (yTgt - R.menuYOff) * math.max(0.05, math.min(1, dt * 14))
+
+        -- Typing into the focused text field
+        local q = R.focusInput and R.inputsById[R.focusInput]
+        if q then
+            if idx[0x1B] then
+                if R.focusInput == "search" then
+                    X.query = q.s
+                    X.focus = false
+                end
+                R.focusInput = nil
+                S.uiDirty = true
+            else
+                local before = q.s
+                for vk = 0x30, 0x39 do
+                    if idx[vk] and #q.s < q.maxLen then q.s = q.s .. string.char(vk) end
+                end
+                local shift = iskeypressed(0x10) == true or iskeypressed(0xA0) == true
+                for vk = 0x41, 0x5A do
+                    if idx[vk] and #q.s < q.maxLen then
+                        local ch = string.char(vk)
+                        if not shift then ch = string.lower(ch) end
+                        q.s = q.s .. ch
+                    end
+                end
+                if idx[0x20] and #q.s < q.maxLen then q.s = q.s .. " " end
+                if idx[0x08] and #q.s > 0 then q.s = string.sub(q.s, 1, -2) end
+                R.focusCursor = #q.s
+                if R.focusInput == "search" then
+                    if q.s ~= before then
+                        X.query = q.s
+                        R.spage = 1
+                        S.uiDirty = true
+                    end
+                    if idx[0x0D] then
+                        X.focus = false
+                        R.focusInput = nil
+                    end
+                end
+            end
+        elseif idx[0xBF] and (R.tab == TAB_SKINS or R.tab == TAB_CHARMS or R.tab == TAB_FINISHERS) then
+            if not X.focus then
+                X.focus = true
+                R.focusInput = "search"
+                local sq = inputState("search", X.query, SEARCH_MAX)
+                R.focusCursor = #sq.s
+                S.uiDirty = true
+            end
+        end
+
+        -- Rebuild the model only when data changed
+        if S.uiDirty then
+            computeModel()
+        elseif R.tab == TAB_SPOOF and SP then
+            local key = snapshotSpoof()
+            if key ~= R._spKey then
+                R._spKey = key
+                computeModel()
+            end
+        end
+
+        -- SP digit typing while editing a stat
+        if R.tab == TAB_SPOOF and SP and SP.state.edit and not R.focusInput then
+            pcall(SP.keyInput)
+        end
+
+        -- Draw
+        if R.alpha > 0.01 then
+            drawMenu(dt)
+        end
+        flushPools()
+    end
+
+    -- ════════════════════════════════════════════════════════════════════════
+    -- BOOTSTRAP / CLEANUP
+    -- ════════════════════════════════════════════════════════════════════════
+    function R.build()
+        UI.x, UI.y = 50, 50
+        UI.sortApplied = UI.sortApplied == true
+        R.tab = TAB_SKINS
+        R.scat = 1
+        R.wpage, R.spage = 1, 1
+        loadSaved()
+        loadRanks()
+        if R.rank.enabled then
+            R.rank.lastAt = 0
+            R.rank.fetchedAt = 0
+            R.rank.tried = false
+        end
+        UI.open = CFG.startOpen ~= false
+        R.alpha = UI.open and 1 or 0
+        R.menuYOff = UI.open and 0 or 8
+        UI._wsel = nil
+        computeModel()
+        S.uiDirty = false
+    end
+
+    function R.removeAll()
+        for i = 1, R.smade do
+            local it = R.spool[i]
+            if it then pcall(function() it.d:Remove() end) end
+        end
+        for i = 1, R.tmade do
+            local it = R.tpool[i]
+            if it then pcall(function() it.d:Remove() end) end
+        end
+        R.spool, R.tpool = {}, {}
+        R.smade, R.tmade = 0, 0
+    end
+
+    function R.refresh()
+        S.uiDirty = true
+    end
+
+    function R.placeUI()
+        -- positions resolve from UI.x / UI.y at draw time
+    end
+
+    return R
+end
+
+local R = __installUI()
+
+-- ════════════════════════════════════════════════════════════════════════════
+-- UI LOOP (Heartbeat, ~30 Hz idle) + globals + spawn
+-- ════════════════════════════════════════════════════════════════════════════
+local function uiLoop()
     local uiConn = nil
     local lastUiAt = 0
+    local lastFrameAt = 0
+    local mouse = nil
+    local uiWorld = game.Address or 0
+    local vAt = -10
+    local lastErr = nil
+
+    local function uiFrame()
+        if not S.running or S.dead then return end
+        local dm = game.Address or 0
+        if dm <= 0x10000 then return end
+        if dm ~= uiWorld then
+            -- New server: the cached mouse belongs to the old world
+            uiWorld = dm
+            mouse = nil
+            R.keys = {}
+            R.popup = nil
+            R.curCombo = nil
+        end
+        if not mouse then
+            local lp = Players.LocalPlayer
+            mouse = lp and lp:GetMouse()
+            if not mouse then return end
+        end
+        local now = os.clock()
+        if now - vAt > 1 then
+            vAt = now
+            local cam = workspace.CurrentCamera
+            local vs = cam and cam.ViewportSize
+            if vs then R.viewW, R.viewH = vs.X, vs.Y end
+        end
+        local dt = math.clamp(now - (lastFrameAt > 0 and lastFrameAt or (now - 0.033)), 0.001, 0.1)
+        lastFrameAt = now
+        local active = isrbxactive() == true
+        local ok, err = pcall(R.frame, dt, mouse.X or 0, mouse.Y or 0,
+            ismouse1pressed() == true, ismouse2pressed() == true, active)
+        if not ok then
+            local msg = tostring(err)
+            if msg ~= lastErr then
+                lastErr = msg
+                log("ui error: %s", msg)
+            end
+        end
+    end
+
     local okc, conn = pcall(function()
         return game:GetService("RunService").Heartbeat:Connect(function()
             if not S.running or S.dead then
@@ -5102,13 +5922,15 @@ local function uiLoop()
                 if c then pcall(function() c:Disconnect() end) end
                 return
             end
-            -- Heartbeat fires every rendered frame; idle UI is throttled to ~30 Hz.
-            -- Dragging, resizing, scroll-dragging and a short flush after release run
-            -- at full frame rate through the cheap drag path (delta positions only).
+            -- Heartbeat fires every rendered frame. Draw at full frame rate while the menu
+            -- is visible (drag/hover/fade stay smooth); when fully closed only poll the
+            -- toggle key at ~30 Hz.
             local now = os.clock()
-            local fast = UI.dragFast or UI.resizing or UI.scrollDrag ~= nil or (UI.flushAt and now < UI.flushAt)
-            if not fast and now - lastUiAt < 0.033 then return end
-            lastUiAt = now
+            local live = UI.open or R.alpha > 0.01 or R.capturing or R.popup ~= nil
+            if not live then
+                if now - lastUiAt < 0.033 then return end
+                lastUiAt = now
+            end
             local ok, err = pcall(uiFrame)
             if not ok then log("ui error: %s", tostring(err)) end
         end)
@@ -5129,27 +5951,29 @@ local function uiLoop()
     end)
 end
 
+_G.RivalsUI = R
 _G.RivalsSkins = {
     state = S,
     ui = UI,
+    rank = R.rank,
     pick = pick,
     pickCos = pickCos,
     clearAll = clearAll,
-    refreshUI = refreshUI,
-    placeUI = placeUI,
+    refreshUI = R.refresh,
+    placeUI = R.placeUI,
     saveUI = saveUI,
     setOpen = function(v)
         UI.open = v == nil and (not UI.open) or v == true
         X.focus = false
-        S.uiDirty = true
+        R.focusInput = nil
+        R.refresh()
         saveUI()
         return UI.open
     end,
     stop = function()
         S.stopReq = true
-        -- The tick thread waits by parking in coroutine.yield and is only woken by its
-        -- Heartbeat callback. Disconnect both callbacks first so nothing from this load can
-        -- touch memory or Drawing again, then finalize immediately even if it was mid-tick.
+        -- Disconnect both callbacks first so nothing from this load can touch memory or
+        -- Drawing again, then finalize immediately even if the tick thread was mid-tick.
         if S.uiConn then
             pcall(function() S.uiConn:Disconnect() end)
             S.uiConn = nil
@@ -5257,7 +6081,7 @@ task.spawn(function()
 end)
 
 task.spawn(function()
-    local ok, err = pcall(buildUI)
+    local ok, err = pcall(R.build)
     if not ok then
         log("ui build failed: %s", tostring(err))
         return
@@ -5265,6 +6089,7 @@ task.spawn(function()
     pcall(function() _G.UI.RemoveTab("Rivals Skins") end)
     uiLoop()
 end)
+
 -- ===== Survive server changes =====
 -- Matcha restarts the LuaVM when the game sends the player to another server, so running
 -- scripts die there unless they queued a loader for the next server. The queued chunk
@@ -5310,8 +6135,22 @@ local function rivalsMain()
         local rivals2 = g2 == 6035872082 or p2 == 17625359962
         local unknown2 = g2 == 0 and p2 == 0
         if not (rivals2 or unknown2) then return end
-        local ok, src = pcall(httpget, "https://raw.githubusercontent.com/qrrlindao/rivals-skin-changer/refs/heads/main/rivals_skin_changer_opensrc.lua")
-        if ok and type(src) == "string" and #src > 1000 then
+        -- Prefer the local copy saved in the Matcha workspace (hybrid name first, then the
+        -- GitHub file name); fall back to the full script hosted on GitHub.
+        local src = nil
+        pcall(function()
+            for _, fname in ipairs({ "rivals_skin_changer_hybrid.lua", "rivals_skin_changer_opensrc.lua" }) do
+                if not src then
+                    local localSrc = readfile(fname)
+                    if type(localSrc) == "string" and #localSrc > 1000 then src = localSrc end
+                end
+            end
+        end)
+        if not src then
+            local ok, up = pcall(httpget, "https://raw.githubusercontent.com/qrrlindao/rivals-skin-changer/refs/heads/main/rivals_skin_changer_opensrc.lua")
+            if ok and type(up) == "string" and #up > 1000 then src = up end
+        end
+        if src then
             local f = loadstring(src)
             if f then pcall(f) end
         end
