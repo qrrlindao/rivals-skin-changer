@@ -583,32 +583,44 @@ end
 
 local stillValid
 
--- pcall(game:IsLoaded()) is false while Roblox is switching servers / loading the next match.
+-- While Roblox switches servers the old DataModel address goes away; the tick sees
+-- game.Address change (or read nil) and drops the dead world. Never call game:IsLoaded():
+-- that method crosses Matcha's bridge into the client and was being hit dozens of times per
+-- tick (every memory write went through checkWorld). A bridge call landing while the client
+-- is mid-transition is what wedged the client.
 local function gameLoading()
-    local okT, t = pcall(function() return type(game.IsLoaded) end)
-    if not okT or t ~= "function" then return false end
-    local ok, v = pcall(function() return game:IsLoaded() end)
-    if not ok then return true end
-    return v == false
+    local dm = game.Address or 0
+    return dm == 0
 end
 
+-- Fingerprint of the live session (DataModel, job, place, workspace, replicated storage,
+-- local player). A tick captures it once; if it changes during a yield the tick aborts
+-- instead of touching addresses that belonged to the old server. The service wrappers are
+-- cached per DataModel so the hot path does not call GetService over and over.
+local sigSvcDm, sigSvcWs, sigSvcRs = 0, 0, 0
+local function sigServices(dm)
+    if dm ~= sigSvcDm then
+        sigSvcDm = dm
+        local ok, w, r = pcall(function()
+            return game:GetService("Workspace"), game:GetService("ReplicatedStorage")
+        end)
+        sigSvcWs = ok and w and w.Address or 0
+        sigSvcRs = ok and r and r.Address or 0
+    end
+    return sigSvcWs, sigSvcRs
+end
 
--- Fingerprint of the live session (DataModel, job, place, workspace, local player, loaded state).
--- A tick captures it once; if it changes during a yield or right before a memory write, the
--- tick aborts instead of touching addresses that belonged to the old server.
 local function worldSig()
     local ok, s = pcall(function()
+        local dm = game.Address or 0
+        local ws, rs = sigServices(dm)
         local lp = Players.LocalPlayer
-        local ws = game:GetService("Workspace")
-        local rs = game:GetService("ReplicatedStorage")
-        return string.format("%x|%s|%s|%x|%x|%x|%s",
-            game.Address or 0,
+        return string.format("%x|%s|%s|%x|%x|%x",
+            dm,
             tostring(game.JobId or "?"),
             tostring(game.PlaceId or "?"),
-            ws and ws.Address or 0,
-            rs and rs.Address or 0,
-            lp and lp.Address or 0,
-            (game:IsLoaded() == true) and "loaded" or "loading")
+            ws, rs,
+            lp and lp.Address or 0)
     end)
     if ok and type(s) == "string" then return s end
     return nil
@@ -648,10 +660,19 @@ end
 
 checkWorld = function(deep)
     if not (S.inTick and S.tickSig ~= nil) then return end
-    local sig = sigNow()
-    if sig == nil or sig ~= S.tickSig then
+    -- Shallow check (every memory write): one DataModel read. The full fingerprint only
+    -- runs after a yield (breathe/pause), where the world could actually have moved on.
+    local dm = game.Address or 0
+    if dm == 0 or (S.world ~= nil and S.world ~= 0 and dm ~= S.world) then
         S.inTickAbort = true
         error("world changed during tick", 0)
+    end
+    if deep then
+        local sig = sigNow()
+        if sig == nil or sig ~= S.tickSig then
+            S.inTickAbort = true
+            error("world changed during tick", 0)
+        end
     end
     if S.root ~= nil and stillValid and not stillValid(S.root) then
         S.inTickAbort = true
@@ -1314,6 +1335,41 @@ local function loadPicks()
     if next(S.desired) then S.desiredChanged = true end
 end
 
+-- Skin -> weapon map learned from the game's shop registry. Kept on disk so the UI shows
+-- every skin sorted under its weapon on the first frame after a join instead of waiting
+-- for the getgc harvest to run again.
+local function saveLearned()
+    local names = {}
+    for n, w in pairs(S.learned) do
+        if type(n) == "string" and type(w) == "string" and w ~= "" and w ~= "?"
+            and not string.find(n, "[\t\r\n]") and not string.find(w, "[\t\r\n]") then
+            names[#names + 1] = n
+        end
+    end
+    table.sort(names)
+    local lines = {}
+    for i = 1, #names do lines[#lines + 1] = names[i] .. "\t" .. S.learned[names[i]] end
+    pcall(writefile, CFG.dir .. "/learned.txt", table.concat(lines, "\n"))
+end
+
+local function loadLearned()
+    if not isfile(CFG.dir .. "/learned.txt") then return 0 end
+    local ok, text = pcall(readfile, CFG.dir .. "/learned.txt")
+    if not ok or type(text) ~= "string" then return 0 end
+    local n = 0
+    for line in string.gmatch(text, "[^\r\n]+") do
+        local c = string.find(line, "\t", 1, true)
+        if c and c > 1 and c < #line then
+            local name, w = string.sub(line, 1, c - 1), string.sub(line, c + 1)
+            if S.learned[name] == nil then
+                S.learned[name] = w
+                n += 1
+            end
+        end
+    end
+    return n
+end
+
 local function saveCos()
     local lines = {}
     for kind, set in pairs(S.cos.desired) do
@@ -1736,6 +1792,19 @@ end
 
 local function redirectCode(folder, weapon, key, pick, out, missed)
     if folder == 0 or key == pick then return false, false end
+    -- Weapons without a "Base<weapon>" module keep their base class in the folder named
+    -- exactly like the weapon, with skin subclasses as children (Sniper, Wildcat, Knife...).
+    -- Renaming that folder breaks the game's own class lookup and every subclass's
+    -- WaitForChild(weapon); renaming the folder away for the default slot leaves its
+    -- EffectCallbacks calling methods the base class lacks (Event Horizon reload, Shadow
+    -- Wildcat poof). Only two sibling subclass modules may trade names; any pair that
+    -- involves the folder itself stays visuals-only.
+    if nameOf(folder) == weapon and findChild(folder, weapon) == 0 then
+        if key == weapon or pick == weapon then
+            return false, false, true
+        end
+        return redirectName(folder, key, pick, false, out, missed), false, false
+    end
     if not isDefaultCodeFolder(folder, weapon, key) then
         local k, p = findChild(folder, key), findChild(folder, pick)
         if k ~= 0 and p == 0 and key ~= weapon then
@@ -1943,14 +2012,15 @@ function Core.apply(weapon, skinName)
     local codeModule = findChild(folder, skinName)
     local defaultFolder = isDefaultCodeFolder(folder, weapon, key)
     local keyModule = not defaultFolder and key ~= weapon and findChild(folder, key) ~= 0
-
-    local okCode, wait = redirectCode(folder, weapon, key, skinName, rec.names, rec.missed)
+    local okCode, wait, skipCode = redirectCode(folder, weapon, key, skinName, rec.names, rec.missed)
     rec.codeWait = wait
     if okCode then
         rec.code = true
         log("%s code runs as %s", skinName, key)
+    elseif skipCode then
+        log("%s: %s base class stays loaded, swap is visuals-only", weapon, skinName)
     end
-    if (codeModule ~= 0 or keyModule) and not rec.code and not (defaultFolder and rec.codeWait) then
+    if not skipCode and (codeModule ~= 0 or keyModule) and not rec.code and not (defaultFolder and rec.codeWait) then
         undoNames(rec.names)
         S.unsafe[weapon] = true
         log("%s -> %s: its code cannot run as %s, so nothing is applied (no half sets)", weapon, skinName, key)
@@ -2746,7 +2816,10 @@ function Cos.watchLoop()
                 CosWatch.hid, CosWatch.killed = 0, 0
                 CosWatch.active = false
                 S.watch = "idle"
+                local okr, rsvc = pcall(function() return game:GetService("ReplicatedStorage") end)
+                CosWatch.keep = (okr and rsvc) or nil
             end
+            S.watchPhase = "watch:keys"
             local key = watchKey()
             if key ~= CosWatch.key then
                 if CosWatch.world == dm then
@@ -2782,7 +2855,13 @@ function Cos.watchLoop()
             CosWatch.active = true
             local now = os.clock()
             local ws = workspace
-            local rs = game:GetService("ReplicatedStorage")
+            local rs = CosWatch.keep
+            if not rs then
+                local okr, rsvc = pcall(function() return game:GetService("ReplicatedStorage") end)
+                rs = okr and rsvc or nil
+                CosWatch.keep = rs
+            end
+            S.watchPhase = "watch:players"
 
             -- Players: health transitions open a window, positions feed the carrying visuals.
             -- Only the enemy's death is ours to dress: that is the kill where our swapped
@@ -2845,7 +2924,8 @@ function Cos.watchLoop()
 
             -- Original server props (broom rig): park the rig into ReplicatedStorage, where it
             -- cannot render. Direct-child checks only - no descendant walks on workspace.
-            if anyHide and #CosWatch.windows > 0 then
+            S.watchPhase = "watch:hide"
+            if anyHide and #CosWatch.windows > 0 and rs then
                 local kids = ws:GetChildren()
                 for i = 1, #kids do
                     local c = kids[i]
@@ -2870,6 +2950,7 @@ function Cos.watchLoop()
             end
 
             -- Per-window: clip server sounds by arrival band, expire.
+            S.watchPhase = "watch:sounds"
             for wi = #CosWatch.windows, 1, -1 do
                 local w = CosWatch.windows[wi]
                 if now > w.untilT then
@@ -2892,7 +2973,7 @@ function Cos.watchLoop()
                                     elseif elapsed >= w.lateFrom and elapsed <= w.lateTo then
                                         kill = true
                                     end
-                                    if kill then
+                                    if kill and rs then
                                         local okh = pcall(function() s.Parent = rs end)
                                         if okh then
                                             CosWatch.killed = CosWatch.killed + 1
@@ -2907,6 +2988,7 @@ function Cos.watchLoop()
             end
 
             -- Chosen finisher's server-only visuals, carried for their duration.
+            S.watchPhase = "watch:spawns"
             for si = #CosWatch.spawns, 1, -1 do
                 local sp = CosWatch.spawns[si]
                 if sp.done or now >= sp.untilT then
@@ -2923,6 +3005,21 @@ function Cos.watchLoop()
             CosWatch.lastErr = err
             log("watch: %s", tostring(err))
         end
+        S.watchAt = os.clock()
+        -- Post-mortem trail: if the client ever hangs mid-round, trace.txt (written by this
+        -- loop, which does not do the heavy scans) shows the phase the tick last reached and
+        -- how long ago the tick / watcher ran.
+        if S.watchAt - (S.traceAt or 0) >= 2 then
+            S.traceAt = S.watchAt
+            pcall(writefile, CFG.dir .. "/trace.txt", string.format(
+                "clock=%.1f tick=%s tickAge=%.1f wphase=%s watchAge=%.1f watch=%s inTick=%s log=%d\nlast=%s\n",
+                S.watchAt, tostring(S.phase),
+                S.watchAt - (tonumber(S.tickAt) or 0),
+                tostring(S.watchPhase),
+                S.watchAt - (tonumber(S.watchAt) or 0),
+                tostring(S.watch), tostring(S.inTick), #S.log, tostring(S.log[#S.log] or "")))
+        end
+        S.watchPhase = "watch:wait"
         task.wait(ok and CosWatch.active and WATCH_TICK or 0.4)
     end
     pcall(Cos.watchCleanup)
@@ -3410,6 +3507,7 @@ function Defs.harvestOwners(seed)
             count += 1
         end
     end)
+    if count > 0 then saveLearned() end
     -- Pass 2: weapon definition registry -> flat index of every key (weapon defaults and
     -- skins alike), so picks never pay a getgc heap scan (~1.5 s) on click. Stale entries
     -- are rejected by Defs.fastSlots and fall back to a fresh scan.
@@ -3761,6 +3859,7 @@ local function worldQuiet(now)
 end
 
 local function tick()
+    S.phase = "tick:start"
     local work = S.queue
     S.queue = {}
     if S.desiredChanged then S.picksPending = true end
@@ -3864,6 +3963,7 @@ local function tick()
         return
     end
 
+    S.phase = "tick:harvest"
     if S.ownersRetryAt and now >= S.ownersRetryAt then
         S.ownersRetryAt = nil
         S.ownersTried = false
@@ -3966,6 +4066,7 @@ local function tick()
     local force = false
     local changed = {}
     local calm = settled()
+    S.phase = "tick:inventory"
     if now - T.invAt >= (calm and 1.5 or 0.5) then
         T.invAt = now
         if timed("inventory read", readInventory, true) then observeInventory(changed) else S.invWeapons = {} end
@@ -4070,9 +4171,10 @@ local function tick()
         S.defFails = {}
     end
 
-    if force or desiredChanged or now - T.recAt >= (calm and 2 or 0.5) then
+    S.phase = "tick:reconcile"
+    if force or desiredChanged or now - T.recAt >= (calm and 3 or 0.5) then
         T.recAt = now
-        if now - (T.cosAt or 0) >= 3 then
+        if now - (T.cosAt or 0) >= 8 then
             T.cosAt = now
             timed("cosmetics scan", Cos.scan)
         end
@@ -4080,6 +4182,7 @@ local function tick()
         timed("reconcile", Core.reconcile, force or desiredChanged)
         S.picksPending = false
     end
+    S.phase = "tick:done"
 end
 
 local function pick(weapon, name)
@@ -6712,9 +6815,10 @@ task.spawn(function()
     loadCos()
     loadCosState()
     pcall(X.loadAll)
-    -- Ordinary loop: tickYield is plain task.wait now, no Heartbeat resume and no parked
-    -- coroutine across a server change. A teleport tears the whole VM down cleanly.
+    -- Ordinary loop: tickYield is plain task.wait, no Heartbeat resume and no parked
+    -- coroutine. A teleport tears the whole VM down cleanly.
     while S.running and not S.stopReq do
+        S.phase = "tick:loop"
         S.inTick = true
         S.inTickAbort = false
         S.inTickSoft = false
@@ -6758,6 +6862,8 @@ task.spawn(function()
         S.inTickAbort = false
         S.inTickSoft = false
         if S.stopReq then break end
+        S.tickAt = os.clock()
+        S.phase = "tick:yield"
         tickYield(0.1)
     end
     tickThread = nil
