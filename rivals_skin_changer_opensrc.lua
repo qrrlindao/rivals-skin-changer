@@ -23,6 +23,14 @@ local CFG = {
     -- the teleport. 6 s of a stable asset/viewmodels root plus the per-write world guards is
     -- the same protection without the long stall.
     writeHold = 6,
+    -- Off by default after the 2026-12-27 freeze: swapping hash-node values inside the game's
+    -- live Lua definition tables (Defs.pair) leaves the client Lua thread spinning inside
+    -- CorePackages (LuauForgeChunks, "run for over 20 seconds" then hang-timeout kill), and
+    -- when it survives a round it gives mismatched sets (skin texture with the old sound).
+    -- With this off the script never writes to Lua GC tables; the picked model, effect
+    -- folders and code modules still redirect. Same for code module name swaps.
+    defSwap = false,
+    codeSwap = false,
 }
 
 local Players = game:GetService("Players")
@@ -1792,6 +1800,7 @@ end
 
 local function redirectCode(folder, weapon, key, pick, out, missed)
     if folder == 0 or key == pick then return false, false end
+    if not CFG.codeSwap then return false, false, true end
     -- Weapons without a "Base<weapon>" module keep their base class in the folder named
     -- exactly like the weapon, with skin subclasses as children (Sniper, Wildcat, Knife...).
     -- Renaming that folder breaks the game's own class lookup and every subclass's
@@ -1800,10 +1809,7 @@ local function redirectCode(folder, weapon, key, pick, out, missed)
     -- Wildcat poof). Only two sibling subclass modules may trade names; any pair that
     -- involves the folder itself stays visuals-only.
     if nameOf(folder) == weapon and findChild(folder, weapon) == 0 then
-        if key == weapon or pick == weapon then
-            return false, false, true
-        end
-        return redirectName(folder, key, pick, false, out, missed), false, false
+        return false, false, true
     end
     if not isDefaultCodeFolder(folder, weapon, key) then
         local k, p = findChild(folder, key), findChild(folder, pick)
@@ -2180,6 +2186,7 @@ local function blocked(weapon, skin, force)
     local ap = S.applied[weapon]
     local swapped = ap and ap.skin == skin and ap.code
     if swapped or eq == skin then return false end
+    if not CFG.codeSwap then return false end
     local folder = codeFolder(weapon)
     local pick = findChild(folder, skin)
     if not SKIN_CODED[weapon] then
@@ -2205,6 +2212,7 @@ local function blocked(weapon, skin, force)
 end
 
 function Core.applyDefs(weapon, skin)
+    if not CFG.defSwap then return false, false end
     local from = defKey(weapon)
     Core.restoreOverride(weapon)
     if from == skin then
@@ -2273,7 +2281,7 @@ function Core.reconcile(force)
     end
 
     for w, skin in pairs(desired) do
-        if S.stopReq then break end
+        if S.stopReq or not CFG.defSwap then break end
         if not blocked(w, skin, false) then
             local ap = S.applied[w]
             if not ap or ap.skin ~= skin then
