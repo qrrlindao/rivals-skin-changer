@@ -1613,7 +1613,7 @@ function Core.scan()
     end
     if not changed then
         for i = 1, #skins do
-            if skins[i].name ~= S.skins[i].name or skins[i].folder ~= S.skins[i].folder then changed = true break end
+            if skins[i].name ~= S.skins[i].name or skins[i].folder ~= S.skins[i].folder or skins[i].weapon ~= S.skins[i].weapon then changed = true break end
         end
     end
     if not changed then return end
@@ -3769,8 +3769,14 @@ end
 
 local function settled()
     for w, skin in pairs(S.desired) do
-        local ap, ov = S.applied[w], S.over[w]
-        if not ap or ap.skin ~= skin or not ov or ov.skin ~= skin or ov.stale then return false end
+        local ap = S.applied[w]
+        if not ap or ap.skin ~= skin then return false end
+        -- Definition swaps are off: S.over stays empty by design, so requiring it here
+        -- would keep the tool "settling" forever and overwrite the status every tick.
+        if CFG.defSwap then
+            local ov = S.over[w]
+            if not ov or ov.skin ~= skin or ov.stale then return false end
+        end
     end
     for _, kind in ipairs({ "charm", "finisher" }) do
         for from, to in pairs(S.cos.desired[kind]) do
@@ -3825,6 +3831,7 @@ local function forgetWorld()
     nameCache = {}
     S.quietKey = nil
     S.quietAt = nil
+    S.quietSince = nil
     if isfile(journalPath()) then pcall(delfile, journalPath()) end
     if isfile(cosStatePath()) then pcall(delfile, cosStatePath()) end
 end
@@ -3836,31 +3843,35 @@ end
 local function worldQuiet(now)
     local r = S.root
     if gameLoading() or not r or not stillValid(r) then
-        S.quietKey, S.quietAt = nil, nil
+        S.quietKey, S.quietAt, S.quietSince = nil, nil, nil
         return false, 0
     end
     -- Re-arm the hold whenever the weapons/viewmodels vector changes. Between matches the
     -- arena can rebuild models while the DataModel, JobId and asset root all stay identical,
     -- so the world-only key never restarted the hold and writes landed mid-rebuild.
+    -- Re-arming is limited to the first writeHold seconds of the world: arena rebuilds are a
+    -- burst right after a load, while lobby churn on the same vectors can go on forever and
+    -- must never postpone the first write indefinitely.
     local hw, hv = readVec(r.weapons), readVec(r.viewmodels)
     local arena = hw and hv and string.format("%x:%x:%x:%x", hw.b, hw.e, hv.b, hv.e) or "?"
     local key = string.format("%x:%x:%x|%s", game.Address or 0, r.assets, r.viewmodels, arena)
+    if S.quietSince == nil then S.quietSince = now end
+    if not S.quietAt then S.quietAt = now end
     if key ~= S.quietKey then
-        S.quietKey, S.quietAt = key, now
-        return false, CFG.writeHold
+        S.quietKey = key
+        if now - S.quietSince < CFG.writeHold then S.quietAt = now end
     end
-    local left = CFG.writeHold - (now - (S.quietAt or now))
+    local left = CFG.writeHold - (now - S.quietAt)
     if left > 0 then return false, left end
+    -- A missing or dead character is checked AFTER the hold and never restarts the
+    -- countdown: respawning while a 1v1 arena loads is normal and must not cost another
+    -- full writeHold.
     local lp = Players.LocalPlayer
     local ch = lp and lp.Character
-    if not ch or not ch.Parent then
-        S.quietKey, S.quietAt = nil, nil
-        return false, 0
-    end
+    if not ch or not ch.Parent then return false, 0 end
     local hrp = ch:FindFirstChild("HumanoidRootPart")
     local hum = ch:FindFirstChildOfClass("Humanoid")
     if not hrp or not hum or (hum.Health or 0) <= 0 or hrp.Parent ~= ch or hum.Parent ~= ch then
-        S.quietKey, S.quietAt = nil, nil
         return false, 0
     end
     return true, 0
@@ -3998,10 +4009,8 @@ local function tick()
             S.harvestFailed = n == 0
             if n > 0 then
                 if unknown > 0 then
-                    for i = 1, #S.skins do
-                        local si = S.skins[i]
-                        if si.weapon == "" and S.learned[si.name] == nil then S.learned[si.name] = "?" end
-                    end
+                    -- Names the harvest still could not place stay out of S.learned so the
+                    -- next pass retries them; writing a "?" marker made them permanent fails.
                     S.skins = {}
                     Core.scan()
                 end
@@ -4022,7 +4031,7 @@ local function tick()
     -- Fresh world after a teleport: S.learned already knows every skin, so the harvest block
     -- above is skipped and S.defIndex is nil again. Rebuild the definition index once, during
     -- the settling hold, instead of letting the first pick pay the getgc scan.
-    if not S.defIndex and not S.ownersRetryAt and now - (S.defIndexAt or -100) >= 8 and #S.skins > 0 then
+    if CFG.defSwap and not S.defIndex and not S.ownersRetryAt and now - (S.defIndexAt or -100) >= 8 and #S.skins > 0 then
         local seed = nil
         for i = 1, #S.skins do
             local si = S.skins[i]
@@ -6819,6 +6828,8 @@ task.spawn(function()
     end
     PREV = nil
     pcall(makefolder, CFG.dir)
+    local learnedOk, learnedErr = pcall(loadLearned)
+    if not learnedOk then log("loadLearned failed: %s", tostring(learnedErr)) end
     loadPicks()
     loadCos()
     loadCosState()
@@ -6858,7 +6869,8 @@ task.spawn(function()
                 S.uiDirty = true
                 setStatus(false, "Loading game...")
             elseif S.inTickSoft then
-                S.quietKey, S.quietAt = nil, nil
+                -- Character changed mid-tick (respawn). Do not clear the world quiet
+                -- timer: the hold is per-world and a respawn must not restart it.
                 setStatus(true, "waiting for your character to settle...")
             else
                 log("error: %s", tostring(err))
