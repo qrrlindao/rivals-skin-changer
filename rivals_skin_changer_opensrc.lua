@@ -6204,10 +6204,15 @@ local function __installUI()
         local pkey = plan.key
         local gA = R.gA or 1
 
-        -- keep the in-memory icon cache bounded (drop oldest not on screen)
-        while #PV.iconOrder > 40 do
+        -- keep the in-memory icon cache bounded (drop oldest not on screen); clear the
+        -- per-plan disk/retry flags too so scrolling back re-reads the file from disk
+        while #PV.iconOrder > 64 do
             local old = table.remove(PV.iconOrder, 1)
-            if old ~= PV.key and old ~= pkey then PV.icons[old] = nil end
+            if old ~= PV.key and old ~= pkey then
+                PV.icons[old] = nil
+                PV.diskTried[old] = nil
+                PV.iconFail[old] = nil
+            end
         end
 
         -- Wing placement: right of the window, top aligned with the list rows; flips left / clamps near edges.
@@ -6234,6 +6239,10 @@ local function __installUI()
             PV.loaded = false
             PV.setKey = nil
             PV.setData = nil
+            -- a fresh selection always retries the disk read instead of trusting a
+            -- stale miss from an earlier visit
+            PV.diskTried[pkey] = nil
+            PV.iconFail[pkey] = nil
         end
 
         -- 1) icon: memory, then disk cache, then queue a background fetch
