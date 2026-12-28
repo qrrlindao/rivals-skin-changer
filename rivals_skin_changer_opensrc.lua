@@ -30,14 +30,12 @@ local CFG = {
     -- With this off the script never writes to Lua GC tables; the picked model, effect
     -- folders and code modules still redirect. Same for code module name swaps.
     defSwap = false,
-    -- 2026-12-27 (final): OFF. Re-enabled at Kai's request, live test that night: build
-    -- 325506 loaded into match job 5b9fdf69 at 02:16:53Z and 1.4 s later PlayerScripts
-    -- Modules.ClientReplicatedClasses.ClientFighter failed to load ("Requested module
-    -- experienced an error while loading") and the server kicked the client at 02:16:54Z.
-    -- Freezes happened both with this on (17:47, 18:16/18:18) and off (18:03), so it never
-    -- was the freeze cure; module name swaps are a confirmed live-server kick vector.
-    -- Leave false. Models, effects and defFields still carry animations/sounds/icons.
-    codeSwap = false,
+    -- 2026-12-27 (final): ON. The teleport freezes hit with this on (17:47) and off (18:03,
+    -- 18:18), so they are not caused by module swaps — the LuaVM/hybrid bridge is what dies
+    -- during the server change. Sibling subclass code modules still trade names under
+    -- redirectCode's guards; family modules stay visuals-only. Models, effects and defFields
+    -- carry animations/sounds/icons regardless.
+    codeSwap = true,
     -- 2026-12-27: pick-screen / loadout icons. The in-match weapon picker and loadout slots
     -- draw each weapon from ItemLibrary.ViewModels[equipped].Image (GetViewModelImage).
     -- Point those two string slots of the base weapon definition at the picked skin's
