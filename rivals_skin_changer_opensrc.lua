@@ -30,12 +30,14 @@ local CFG = {
     -- With this off the script never writes to Lua GC tables; the picked model, effect
     -- folders and code modules still redirect. Same for code module name swaps.
     defSwap = false,
-    -- 2026-12-27 (later): back ON at Kai's request. The two teleport freezes (17:47 with
-    -- this on, 18:03 with it off) were not caused by module swaps: the queued loader chunk
-    -- called game:IsLoaded() before writing boot.txt and wedged during the server join in
-    -- both cases. Fixed in the loader (waits on Heartbeat instead). Sibling subclass modules
-    -- still trade names under redirectCode's guards; family modules stay visuals-only.
-    codeSwap = true,
+    -- 2026-12-27 (final): OFF. Re-enabled at Kai's request, live test that night: build
+    -- 325506 loaded into match job 5b9fdf69 at 02:16:53Z and 1.4 s later PlayerScripts
+    -- Modules.ClientReplicatedClasses.ClientFighter failed to load ("Requested module
+    -- experienced an error while loading") and the server kicked the client at 02:16:54Z.
+    -- Freezes happened both with this on (17:47, 18:16/18:18) and off (18:03), so it never
+    -- was the freeze cure; module name swaps are a confirmed live-server kick vector.
+    -- Leave false. Models, effects and defFields still carry animations/sounds/icons.
+    codeSwap = false,
     -- 2026-12-27: pick-screen / loadout icons. The in-match weapon picker and loadout slots
     -- draw each weapon from ItemLibrary.ViewModels[equipped].Image (GetViewModelImage).
     -- Point those two string slots of the base weapon definition at the picked skin's
@@ -3010,6 +3012,12 @@ function Cos.watchLoop()
                 CosWatch.active = false
                 return true
             end
+            if S.parkUntil and os.clock() < S.parkUntil then
+                -- Server switch in progress: the old addresses are going away. Touch nothing.
+                CosWatch.active = false
+                S.watchPhase = "watch:parked"
+                return true
+            end
             local dm = game.Address or 0
             if dm == 0 or gameLoading() then
                 -- Between servers: old addresses may already be dead. Touch nothing.
@@ -4523,6 +4531,10 @@ end
 
 local function tick()
     S.phase = "tick:start"
+    if S.parkUntil then
+        if os.clock() < S.parkUntil then return end
+        S.parkUntil = nil
+    end
     local work = S.queue
     S.queue = {}
     if S.desiredChanged then S.picksPending = true end
@@ -4538,6 +4550,8 @@ local function tick()
             S.picksPending = true
             S.uiDirty = true
             setStatus(false, "Loading game...")
+            -- Park the whole loop: no game reads at all while the client swaps servers.
+            S.parkUntil = os.clock() + CFG.writeHold
         elseif S.world == 0 then
             S.picksPending = true
         end
@@ -4561,7 +4575,15 @@ local function tick()
             forgetWorld()
             S.picksPending = true
             desiredChanged = true
-            log("new game world: applying the picks again")
+            S.world, S.job, S.place = dm, job, place
+            -- Freeze fix: the tick that detects the new world used to resolve the asset
+            -- root and run Core.scan right there, while Roblox was still loading the
+            -- server. Bridge reads during that window wedged the VM (18:03:33, 18:18:04
+            -- traces both stop the instant the new world was touched). Park everything
+            -- for writeHold seconds; the queued loader takes over or we resume settled.
+            S.parkUntil = os.clock() + CFG.writeHold
+            log("new game world: parked %ds while the client settles", CFG.writeHold)
+            return
         end
         S.world, S.job, S.place = dm, job, place
     end
@@ -7538,6 +7560,17 @@ task.spawn(function()
     -- Ordinary loop: tickYield is plain task.wait, no Heartbeat resume and no parked
     -- coroutine. A teleport tears the whole VM down cleanly.
     while S.running and not S.stopReq do
+        if S.parkUntil then
+            if os.clock() < S.parkUntil then
+                -- Server switch parked: only the clock runs here. No game property reads,
+                -- no LocalPlayer/Character lookups, no memory traffic until it settles.
+                S.phase = "tick:parked"
+                S.inTick = false
+                tickYield(0.25)
+                continue
+            end
+            S.parkUntil = nil
+        end
         S.phase = "tick:loop"
         S.inTick = true
         S.inTickAbort = false
@@ -7569,6 +7602,7 @@ task.spawn(function()
                 S.picksPending = true
                 S.uiDirty = true
                 setStatus(false, "Loading game...")
+                S.parkUntil = os.clock() + CFG.writeHold
             elseif S.inTickSoft then
                 -- Character changed mid-tick (respawn). Do not clear the world quiet
                 -- timer: the hold is per-world and a respawn must not restart it.
