@@ -20,15 +20,18 @@ local CFG = {
     -- keeps building its viewmodels/models right after a join, and writing while the roots
     -- are still changing is what used to crash the client. Previously this was 12 s and it
     -- also restarted on every character respawn, which pushed the first apply 30-40 s after
-    -- the teleport. 6 s of a stable asset/viewmodels root plus the per-write world guards is
-    -- the same protection without the long stall.
-    writeHold = 6,
+    -- the teleport. The queued teleport loader already holds the chunk 2.5 s after the world
+    -- changes and the boot gate below adds its own hold + live-character check before this
+    -- countdown even starts, so 3.5 s of a stable asset/viewmodels root plus the per-write
+    -- world guards keeps the same protection without the long stall.
+    writeHold = 3.5,
     -- Seconds the freshly loaded instance stays parked before its first client/memory read.
     -- The queued teleport reload fires ~2.5 s after the join while Roblox is still loading
     -- the server, and the first tick walked the asset tree that early (18:43:10 freeze: last
     -- log was "module-loaded field not found", tick wedged inside Core.scan). The boot gate
-    -- also waits for a live character before the scan; writeHold then counts from there.
-    bootHold = 6,
+    -- also waits for a live character AND an unchanged world fingerprint before the scan, so
+    -- a short hold is enough: a world that moves during it re-arms the hold on the new one.
+    bootHold = 1.5,
     -- Off by default after the 2026-12-27 freeze: swapping hash-node values inside the game's
     -- live Lua definition tables (Defs.pair) leaves the client Lua thread spinning inside
     -- CorePackages (LuauForgeChunks, "run for over 20 seconds" then hang-timeout kill), and
@@ -1581,6 +1584,62 @@ local function loadCosState()
     writeCosState()
 end
 
+-- Catalog cache: written after every live scan so a freshly loaded chunk can show the full
+-- weapon/skin list on the very first frame, before the boot gate lets the first Core.scan
+-- touch memory. The live scan replaces it as soon as it runs (same data -> no-op).
+local function catalogPath()
+    return CFG.dir .. "/catalog.txt"
+end
+
+local function saveCatalog(weapons, skins)
+    local lines = {}
+    for i = 1, #weapons do lines[#lines + 1] = "W\t" .. weapons[i] end
+    for i = 1, #skins do
+        local s = skins[i]
+        lines[#lines + 1] = "S\t" .. s.name .. "\t" .. s.folder .. "\t" .. s.weapon
+    end
+    pcall(writefile, catalogPath(), table.concat(lines, "\n"))
+end
+
+function Core.loadCatalogCache()
+    if #S.skins > 0 then return false end
+    local p = catalogPath()
+    if not isfile(p) then return false end
+    local ok, text = pcall(readfile, p)
+    if not ok or type(text) ~= "string" then return false end
+    local weapons, skins = {}, {}
+    for line in string.gmatch(text, "[^\r\n]+") do
+        local kind = string.sub(line, 1, 1)
+        if kind == "W" and string.sub(line, 2, 2) == "\t" then
+            local w = string.sub(line, 3)
+            if w ~= "" then weapons[#weapons + 1] = w end
+        elseif kind == "S" and string.sub(line, 2, 2) == "\t" then
+            local name, folder, weapon = string.match(string.sub(line, 3), "^([^\t]*)\t([^\t]*)\t([^\t]*)$")
+            if name and name ~= "" then
+                skins[#skins + 1] = { name = name, folder = folder or "", weapon = weapon or "" }
+            end
+        end
+    end
+    if #weapons == 0 or #skins == 0 then return false end
+    local index, byWeapon = {}, {}
+    for i = 1, #skins do
+        index[skins[i].name] = skins[i]
+        local w = skins[i].weapon
+        if w ~= "" then
+            local t = byWeapon[w]
+            if not t then t = {} byWeapon[w] = t end
+            t[#t + 1] = skins[i].name
+        end
+    end
+    S.weapons = weapons
+    S.skins = skins
+    S.skinIndex = index
+    S.skinsByWeapon = byWeapon
+    S.uiDirty = true
+    log("catalog cache: %d weapons, %d skins", #weapons, #skins)
+    return true
+end
+
 function Core.scan()
     S.scanAt = os.clock()
     local r = S.root
@@ -1677,6 +1736,7 @@ function Core.scan()
     S.skinsByWeapon = byWeapon
     S.catalogGrew = true
     S.uiDirty = true
+    saveCatalog(weapons, skins)
     log("catalog: %d weapons, %d skins", #weapons, #skins)
 end
 
@@ -1754,6 +1814,8 @@ local function buildDonorIndex()
             budget -= 1
             visits = visits + 1
             if budget < 0 or S.stopReq then return end
+            -- Slice the walk so a long index never holds the Lua thread (and the UI) for 0.7 s.
+            if visits % 256 == 0 then breathe() end
             local c = list[i]
             local n = nameOf(c)
             if n ~= "" then
@@ -3908,7 +3970,9 @@ function Defs.harvestOwners(seed)
         S.defPreloaded = true
     end
     if count == 0 and start then log("harvest: %s definition keys: %s", seed, keysOf(start.value)) end
-    return count > 0 and count or indexed
+    -- Second value: shop-registry hits (learned owners). Callers that need the owner map can
+    -- tell a pass-1 hit from a pass-2-only hit (definition index) and move to the next seed.
+    return count > 0 and count or indexed, count
 end
 
 -- Per-instance animation/sound redirect for live ClientViewModels.
@@ -4558,6 +4622,58 @@ local function bootReady()
     return ok and ready == true
 end
 
+-- Seed candidates for Defs.harvestOwners. getgc(name) is a full heap scan and occasionally
+-- returns no usable hits for a single skin name (seen live: "10B Visits" found 0 candidates on
+-- one reload and 468 names on the next, costing a 15 s retry). Weapon names are referenced by
+-- far more tables (Assault Rifle ~100 hits vs ~10 for a skin), so try a few candidates in
+-- order: weapons first (definition index), then weapon-folder skins and other skins (shop
+-- registry / owner map).
+local function harvestSeedList(needLearn)
+    local out, seen = {}, {}
+    local function add(s)
+        if type(s) == "string" and s ~= "" and not seen[s] then
+            seen[s] = true
+            out[#out + 1] = s
+        end
+    end
+    local function addWeapons()
+        for i = 1, #S.weapons do add(S.weapons[i]) end
+    end
+    local function addFolderSkins()
+        for i = 1, #S.skins do
+            local si = S.skins[i]
+            if si.weapon ~= "" and si.folder == si.weapon then add(si.name) end
+        end
+    end
+    local function addSkins()
+        for i = 1, #S.skins do
+            local si = S.skins[i]
+            if si.weapon ~= "" then add(si.name) end
+        end
+    end
+    if needLearn then
+        addFolderSkins()
+        addSkins()
+        addWeapons()
+    else
+        addWeapons()
+        addFolderSkins()
+        addSkins()
+    end
+    return out
+end
+
+local function harvestWithSeeds(maxTries, needLearn)
+    local seeds = harvestSeedList(needLearn)
+    local n, learned, used = 0, 0, seeds[1]
+    for i = 1, math.min(#seeds, maxTries or 3) do
+        local a, b = Defs.harvestOwners(seeds[i])
+        n, learned, used = a or 0, b or 0, seeds[i]
+        if n > 0 and (not needLearn or learned > 0) then break end
+    end
+    return n, used, learned
+end
+
 local function tick()
     S.phase = "tick:start"
     if S.parkUntil then
@@ -4570,9 +4686,21 @@ local function tick()
             S.bootAt = bootNow
             S.bootUntil = bootNow + CFG.bootHold
         end
+        if S.bootSig == nil then S.bootSig = S.tickSig or sigNow() end
         if bootNow < S.bootUntil then
             S.phase = "tick:boot"
             S.parkUntil = S.bootUntil
+            return
+        end
+        -- The world moved while the hold was counting (server swap / client still landing):
+        -- restart the short hold against the new fingerprint instead of scanning a half-built
+        -- world. S.tickSig is the fingerprint captured for this tick.
+        local curSig = S.tickSig or sigNow()
+        if S.bootSig ~= nil and curSig ~= nil and curSig ~= S.bootSig then
+            S.bootAt, S.bootSig = bootNow, curSig
+            S.bootUntil = bootNow + CFG.bootHold
+            S.parkUntil = S.bootUntil
+            S.phase = "tick:boot"
             return
         end
         if not bootReady() then
@@ -4633,8 +4761,9 @@ local function tick()
             S.bootAt = os.clock()
             S.bootUntil = S.bootAt + CFG.bootHold
             S.bootGateDone = false
+            S.bootSig = sigNow()
             S.parkUntil = S.bootUntil
-            log("new game world: parked %ds while the client settles", CFG.bootHold)
+            log("new game world: parked %.1fs while the client settles", CFG.bootHold)
             return
         end
         S.world, S.job, S.place = dm, job, place
@@ -4722,8 +4851,8 @@ local function tick()
         if unknown > 0 and seed then
             if unknown > 0 then setStatus(true, "reading the game's skin list (%d skins, a few seconds)...", unknown) end
             pause(0.05)
-            local n = Defs.harvestOwners(seed)
-            log("skin list read from %s: %d entries", seed, n)
+            local n, usedSeed = harvestWithSeeds(4, true)
+            log("skin list read from %s: %d entries", tostring(usedSeed), n)
             S.harvestFailed = n == 0
             if n > 0 then
                 if unknown > 0 then
@@ -4757,7 +4886,7 @@ local function tick()
         end
         if seed then
             S.defIndexAt = now
-            local n = Defs.harvestOwners(seed)
+            local n = harvestWithSeeds(4, false)
             if n > 0 and S.defIndex then
                 log("definition index: %d names", n)
             else
@@ -7627,6 +7756,9 @@ task.spawn(function()
     pcall(makefolder, CFG.dir)
     local learnedOk, learnedErr = pcall(loadLearned)
     if not learnedOk then log("loadLearned failed: %s", tostring(learnedErr)) end
+    -- Seed the list from the last live scan so the UI shows every weapon and skin on the
+    -- first frame; the boot gate's Core.scan replaces it with the live catalog.
+    pcall(Core.loadCatalogCache)
     loadPicks()
     loadCos()
     loadCosState()
