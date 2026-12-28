@@ -7788,7 +7788,12 @@ local function scheduleRetry(why)
             if n >= 240 then
                 if conn then pcall(function() conn:Disconnect() end) end
                 conn = nil
-                pcall(loadNow, why .. " retry#" .. tostring(attempts + 1))
+                -- Off the Heartbeat callback: never run the script chunk inside a
+                -- Matcha engine-callback dispatch (see waitThenLoad note).
+                pcall(task.spawn, function()
+                    local ok, e = pcall(loadNow, why .. " retry#" .. tostring(attempts + 1))
+                    if not ok then boot("retry call error: " .. tostring(e)) end
+                end)
             end
         end)
     end)
@@ -7869,8 +7874,21 @@ local function waitThenLoad(label, waitLeave, maxLeaveSeconds)
                 if conn then pcall(function() conn:Disconnect() end) end
                 conn = nil
                 boot(label .. " after " .. tostring(n) .. " frame(s), settle " .. string.format("%.2f", now - leftAt) .. "s")
-                local ok, e = pcall(loadNow, label)
-                if not ok then boot("load call error: " .. tostring(e)) end
+                -- Never run the 330 KB chunk inside this Heartbeat callback. Every
+                -- teleport reload where loadNow ran in the callback ended with the Matcha
+                -- LuaVM dead within 0.4 s (trace.txt frozen at tick:parked) and the client
+                -- gone ~7 s later; an in-place test of the same chunk from a plain exec
+                -- context ran fine. Hand it to its own task thread instead; the working
+                -- competitor loader loads its chunk from a task.spawn thread too.
+                local spawned, serr = pcall(task.spawn, function()
+                    local ok2, e2 = pcall(loadNow, label)
+                    if not ok2 then boot("load call error: " .. tostring(e2)) end
+                end)
+                if not spawned then
+                    boot("task.spawn failed (" .. tostring(serr) .. ") -> loading inline")
+                    local ok, e = pcall(loadNow, label)
+                    if not ok then boot("load call error: " .. tostring(e)) end
+                end
             end
         end)
     end)
