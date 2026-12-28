@@ -6364,9 +6364,12 @@ local function __installUI()
     end
 
     -- List row: square violet-tinted selection + 2px accent bar, square hover fill.
-    local function listRow(x, y, w, text, mark, markCol, selected, empty)
-        if empty then return false end
+    -- Optional `star` draws the favorite toggle in an 18px cell on the left (skin rows);
+    -- returns rowHit, starHit. Left rows pass no star and keep the old 12px text inset.
+    local function listRow(x, y, w, text, mark, markCol, selected, empty, star, starOn)
+        if empty then return false, false end
         local hit = R.hit(x, y, w, ROW_H)
+        local starHit = star ~= nil and R.hit(x, y, 18, ROW_H) or false
         if selected then
             R.rect(x, y, w, ROW_H, PAL.accentBg, 1, 57)
             R.rect(x, y, 2, ROW_H, PAL.accent, 1, 58)
@@ -6374,12 +6377,19 @@ local function __installUI()
             R.rect(x, y, w, ROW_H, PAL.rowHover, 1, 57)
         end
         local tc = (selected or hit) and PAL.white or PAL.t220
+        local tx = x + 12
+        if star ~= nil then
+            -- Favorite star: accent-lit when starred, white on hover, dim otherwise.
+            if starHit and not selected then R.rect(x, y, 18, ROW_H, PAL.rowHover, 1, 58) end
+            R.text(x + 7, y + 3, star, starOn and PAL.accentHi or (starHit and PAL.white or PAL.t150), 1, 62)
+            tx = x + 24
+        end
         local mw = (mark and mark ~= "") and (tw(mark) + 14) or 0
-        R.text(x + 12, y + 3, fit(text, w - 24 - mw), tc, 1, 62)
+        R.text(tx, y + 3, fit(text, x + w - 12 - tx - mw), tc, 1, 62)
         if mark and mark ~= "" then
             R.text(x + w - 14 - tw(mark), y + 3, mark, markCol or PAL.accentHi, 1, 62)
         end
-        return hit
+        return hit, starHit
     end
 
     local function inputState(id, init, maxLen)
@@ -6744,8 +6754,18 @@ local function __installUI()
             local lhit = listRow(lx, y, lw, lr and lr.name or "", lr and lr.mark or "", lr and lr.markCol, lr and lr.selected, not (lr and lr.name))
             if lhit and R.clicked then clickLeftRow(i) end
             local rr = R.rrows[i]
-            local rhit = listRow(rx, y, rw, rr and rr.name or "", rr and rr.mark or "", rr and rr.markCol, rr and rr.selected, not (rr and rr.name))
-            if rhit and R.clicked then clickRightRow(i) end
+            local s = rr and rr.name
+            local canFav = s ~= nil and s ~= "(default)"
+            local rhit, starHit = listRow(rx, y, rw, s or "", rr and rr.mark or "", rr and rr.markCol,
+                rr and rr.selected, not s, canFav and "*" or nil, canFav and X.favs[s] == true or false)
+            if canFav and ((starHit and R.clicked) or (rhit and R.clicked2)) then
+                -- Star cell (left click) or right-click anywhere on the row toggles favorite
+                -- without picking the skin. X.toggleFav bumps favVer so the list re-sorts.
+                X.toggleFav(s)
+                S.uiDirty = true
+            elseif rhit and R.clicked then
+                clickRightRow(i)
+            end
         end
     end
 
@@ -6877,7 +6897,7 @@ local function __installUI()
 
         R.rect(lx, y - 6, FULL_W - 32, 1, PAL.hair, 1, 56)
         y += 4
-        R.text(lx, y + 4, fit("right-click a skin row to star/unstar it.  / focuses search.", FULL_W - 32), PAL.t160, 1, 63)
+        R.text(lx, y + 4, fit("click the * beside a skin (or right-click the row) to favorite it.  / focuses search.", FULL_W - 32), PAL.t160, 1, 63)
         y += 18
         R.text(lx, y + 4, fit("files: " .. CFG.dir .. "/  (ui.txt, ranks.txt, favorites.txt)", FULL_W - 32), PAL.t150, 1, 63)
     end
@@ -7293,6 +7313,7 @@ local function __installUI()
         if R.capturing or not active then
             -- Draw only: no widget actions while listening for a key or when Roblox is unfocused
             R.clicked = false
+            R.clicked2 = false
             if S.uiDirty then computeModel() end
             if R.alpha > 0.01 then drawMenu(dt) end
             flushPools()
