@@ -4674,6 +4674,24 @@ local function harvestWithSeeds(maxTries, needLearn)
     return n, used, learned
 end
 
+-- True while the pointer is touching the open window (drag, click, hover movement), plus
+-- a short tail so a quick release doesn't wake a blocking scan mid-gesture. Capped at 8s
+-- of continuous deferral so picks still reconcile during long menu sessions.
+local function uiInteracting(now)
+    local t = S.uiTouchAt
+    if not t then return false end
+    if now - t > 0.6 then
+        S.uiDeferFrom = nil
+        return false
+    end
+    if not S.uiDeferFrom then S.uiDeferFrom = now end
+    if now - S.uiDeferFrom > 8 then
+        S.uiDeferFrom = now
+        return false
+    end
+    return true
+end
+
 local function tick()
     S.phase = "tick:start"
     if S.parkUntil then
@@ -4770,6 +4788,13 @@ local function tick()
     end
 
     local now = os.clock()
+    -- The LuaVM is single-threaded: every getgc() below freezes RenderStepped (and with it
+    -- the Drawing window) for 1-1.5s. While the pointer is on the window, stay out of the
+    -- blocking scans; the next tick 0.1s later retries once the gesture is over.
+    if uiInteracting(now) then
+        S.phase = "tick:ui-defer"
+        return
+    end
     if now - nameCacheAt > 3 then
         nameCache = {}
         nameCacheAt = now
@@ -4892,6 +4917,8 @@ local function tick()
             else
                 S.defIndex = nil
             end
+            -- Let the UI render a frame between this getgc scan and the prewarm scans.
+            return
         end
     end
 
@@ -4912,6 +4939,8 @@ local function tick()
                     -- Always allowed: the inventory also tells us which charm and finisher
                     -- each weapon carries, which is the source list of those tabs.
                     timed("inventory read (prewarm)", readInventory, true)
+                    -- One blocking scan per tick: leave a render slot before the donor build.
+                    if not S.donors then return end
                 end
                 if not S.donors then
                     timed("donor index (prewarm)", buildDonorIndex)
@@ -7410,11 +7439,20 @@ local function __installUI()
     -- ════════════════════════════════════════════════════════════════════════
     function R.frame(dt, mx, my, mdown, m2down, active)
         local now = os.clock()
+        local pmx, pmy = R.pmx, R.pmy
         R.now = now
         R.mx, R.my = mx, my
+        R.pmx, R.pmy = mx, my
         R.clicked = mdown and not R.down
         R.clicked2 = m2down and not R.down2
         R.down, R.down2 = mdown, m2down
+        -- UI touch stamp: the tick thread defers its blocking getgc/memory scans for a
+        -- moment while this is fresh so dragging/hovering the window never freezes.
+        if mdown or m2down or (pmx and (mx ~= pmx or my ~= pmy) and R.ox and
+            mx >= R.ox - 260 and mx <= R.ox + WIN_W + 260 and
+            my >= R.oy - 36 and my <= R.oy + WIN_H + 36) then
+            S.uiTouchAt = now
+        end
         R.popupPick = nil
         R.pendingToggle = false
         R.sframe += 1
@@ -7615,7 +7653,7 @@ end
 local R = __installUI()
 
 -- ════════════════════════════════════════════════════════════════════════════
--- UI LOOP (Heartbeat, ~30 Hz idle) + globals + spawn
+-- UI LOOP (RenderStepped, ~30 Hz idle) + globals + spawn
 -- ════════════════════════════════════════════════════════════════════════════
 local function uiLoop()
     local uiConn = nil
@@ -7664,28 +7702,43 @@ local function uiLoop()
         end
     end
 
+    local function onFrame()
+        if not S.running or S.dead then
+            -- Never Disconnect inside our own callback: Matcha frees the signal slot
+            -- mid-dispatch and the LuaVM dies right after. stop()/finalize() disconnect
+            -- S.uiConn from outside; here we just go quiet.
+            if S.uiConn == uiConn then S.uiConn = nil end
+            uiConn = nil
+            return
+        end
+        -- Draw at full render rate while the menu is visible (drag/hover/fade stay smooth);
+        -- when fully closed only poll the toggle key at ~30 Hz.
+        local now = os.clock()
+        local live = UI.open or R.alpha > 0.01 or R.capturing or R.popup ~= nil
+        if not live then
+            if now - lastUiAt < 0.033 then return end
+            lastUiAt = now
+        end
+        local ok, err = pcall(uiFrame)
+        if not ok then log("ui error: %s", tostring(err)) end
+    end
+
+    -- RenderStepped fires once per rendered frame, right before the frame is drawn, so a
+    -- Drawing move (window drag, hover, fade) lands on the frame the mouse moved. Matcha's
+    -- Heartbeat/Stepped dispatcher only runs at ~20 Hz even while the client renders at
+    -- 144+, which capped the menu at ~10-20 fps and made dragging look choppy.
+    local okr, rconn = pcall(function()
+        return game:GetService("RunService").RenderStepped:Connect(onFrame)
+    end)
+    if okr and rconn then
+        uiConn = rconn
+        S.uiConn = rconn
+        log("ui loop: renderstepped connected")
+        return
+    end
+    log("ui loop: renderstepped failed (%s) - trying heartbeat", tostring(rconn))
     local okc, conn = pcall(function()
-        return game:GetService("RunService").Heartbeat:Connect(function()
-            if not S.running or S.dead then
-                -- Never Disconnect inside our own Heartbeat callback: Matcha frees the
-                -- signal slot mid-dispatch and the LuaVM dies right after. stop()/finalize()
-                -- disconnect S.uiConn from outside; here we just go quiet.
-                if S.uiConn == uiConn then S.uiConn = nil end
-                uiConn = nil
-                return
-            end
-            -- Heartbeat fires every rendered frame. Draw at full frame rate while the menu
-            -- is visible (drag/hover/fade stay smooth); when fully closed only poll the
-            -- toggle key at ~30 Hz.
-            local now = os.clock()
-            local live = UI.open or R.alpha > 0.01 or R.capturing or R.popup ~= nil
-            if not live then
-                if now - lastUiAt < 0.033 then return end
-                lastUiAt = now
-            end
-            local ok, err = pcall(uiFrame)
-            if not ok then log("ui error: %s", tostring(err)) end
-        end)
+        return game:GetService("RunService").Heartbeat:Connect(onFrame)
     end)
     if okc and conn then
         uiConn = conn
