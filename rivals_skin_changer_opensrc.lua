@@ -30,7 +30,32 @@ local CFG = {
     -- With this off the script never writes to Lua GC tables; the picked model, effect
     -- folders and code modules still redirect. Same for code module name swaps.
     defSwap = false,
-    codeSwap = false,
+    -- 2026-12-27 (later): back ON at Kai's request. The two teleport freezes (17:47 with
+    -- this on, 18:03 with it off) were not caused by module swaps: the queued loader chunk
+    -- called game:IsLoaded() before writing boot.txt and wedged during the server join in
+    -- both cases. Fixed in the loader (waits on Heartbeat instead). Sibling subclass modules
+    -- still trade names under redirectCode's guards; family modules stay visuals-only.
+    codeSwap = true,
+    -- 2026-12-27: pick-screen / loadout icons. The in-match weapon picker and loadout slots
+    -- draw each weapon from ItemLibrary.ViewModels[equipped].Image (GetViewModelImage).
+    -- Point those two string slots of the base weapon definition at the picked skin's
+    -- images so the selection screen shows the skin again. Only Image/ImageHighResolution
+    -- string values are swapped; Animations/RootPartOffset and the skin's own table stay
+    -- untouched (the whole-definition defSwap is what froze the client).
+    imgSwap = true,
+    -- 2026-12-27: definition field redirect — the technique the working Matcha changer uses.
+    -- Copies Animations, RootPartOffset, Image and ImageHighResolution from the picked
+    -- skin's ItemLibrary.ViewModels entry into the base weapon's entry, one way, field by
+    -- field; the definition table itself is never swapped. ClientViewModel.new reads
+    -- Info.RootPartOffset, ViewModelAnimator.new reads Info.Animations and resolves names
+    -- through AnimationLibrary (AnimationID + SoundCallback + EffectCallback), so every
+    -- viewmodel the game builds after this loads the skin's tracks, sounds, offsets and
+    -- icon natively — instant on weapon switch, no live-viewmodel race.
+    defFields = true,
+    -- 2026-12-27: per-instance animation/sound redirect (legacy fallback when defFields is
+    -- false). Repoints the live local-player ClientViewModel + ViewModelAnimator at the skin's
+    -- own ItemLibrary definition. Kept for rollback only.
+    animSwap = true,
 }
 
 local Players = game:GetService("Players")
@@ -94,6 +119,7 @@ local S = {
     verifyAt = nil,
     learned = {},
     ownersTried = false,
+    animInfo = {},
     log = {},
 }
 
@@ -108,6 +134,7 @@ S.cos = {
     retry = {},
 }
 local Defs = {}
+local VmAnim = {}
 local UI = { items = {}, buttons = {}, x = 240, y = 120, open = true, accentItems = {}, kbSkin = 1, kbWpn = 1, kbFocus = "skin", kbShow = false, tipName = nil, wPages = 1, sPages = 1, rowsVis = 14, bottomItems = {}, bottomBtns = {}, winH = 432 }
 
 local function log(fmt, ...)
@@ -1239,9 +1266,13 @@ local function writeJournal()
     end
     local lines = {}
     for _, ov in pairs(S.over) do
-        for i = 1, #ov.writes do
-            local w = ov.writes[i]
-            lines[#lines + 1] = string.format("W %x %x %x", w.slot, w.orig, w.value)
+        -- Definition field redirects persist their originals in _G.RivalsDefFields with
+        -- liveness checks; raw journal W lines would write them back unvalidated.
+        if ov.kind ~= "def" then
+            for i = 1, #ov.writes do
+                local w = ov.writes[i]
+                lines[#lines + 1] = string.format("W %x %x %x", w.slot, w.orig, w.value)
+            end
         end
     end
     for _, ap in pairs(S.applied) do
@@ -1880,7 +1911,16 @@ end
 function Core.restoreOverride(weapon)
     local ov = S.over[weapon]
     if not ov then return end
-    if not worldGone() and stillValid(S.root) then Defs.restore(ov.writes) end
+    if ov.kind == "def" then
+        if not worldGone() and ov.from then
+            local n = Defs.fieldUndo(ov.from)
+            if n > 0 then log("definition fields %s -> default (%d restored)", tostring(ov.from), n) end
+        end
+    elseif ov.kind == "anim" then
+        if not worldGone() then VmAnim.undo(ov) end
+    elseif not worldGone() and stillValid(S.root) then
+        Defs.restore(ov.writes)
+    end
     S.over[weapon] = nil
 end
 
@@ -1946,6 +1986,16 @@ function Core.restoreAll()
         S.retry = {}
         S.defRetry = {}
         S.defFails = {}
+        S.animInfo = {}
+        S.animScan = nil
+        S.animProbeAt = nil
+        S.animRefreshAt = nil
+        S.animLogAt = nil
+        S.fpSig = nil
+        S.fpHeld = nil
+        S.heldWeapon = nil
+        S.heldNotice = nil
+        S.animNeedScan = nil
         S.cos.applied = { charm = {}, finisher = {} }
         S.cos.retry = {}
         S.cos.cache = {}
@@ -1957,7 +2007,10 @@ function Core.restoreAll()
     local names = {}
     for w in pairs(S.applied) do names[#names + 1] = w end
     for w in pairs(S.over) do names[#names + 1] = w end
-    for i = 1, #names do Core.restore(names[i]) end
+    for i = 1, #names do
+        -- Leave the weapon in hand alone until it is holstered (unless we are shutting down).
+        if S.stopReq or S.heldWeapon ~= names[i] then Core.restore(names[i]) end
+    end
     Cos.undoAll()
 end
 
@@ -2212,33 +2265,139 @@ local function blocked(weapon, skin, force)
 end
 
 function Core.applyDefs(weapon, skin)
-    if not CFG.defSwap then return false, false end
     local from = defKey(weapon)
-    Core.restoreOverride(weapon)
+    local prev = S.over[weapon]
+    local gen = (S.applied[weapon] and S.applied[weapon].a) or 0
+    if prev and prev.from ~= from then
+        -- Loadout moved to another base (owned skin equipped/de-equipped): undo the old
+        -- base's definition fields before writing the new one.
+        Core.restoreOverride(weapon)
+        prev = nil
+    end
     if from == skin then
-        S.over[weapon] = { skin = skin, from = from, writes = {}, verifiedAt = os.clock() }
+        if prev then
+            Core.restoreOverride(weapon)
+        elseif CFG.defFields then
+            -- This base may still carry field overrides from an earlier run of the script.
+            Defs.fieldUndo(from)
+        end
+        S.over[weapon] = { kind = "def", skin = skin, from = from, writes = {}, gen = gen, noop = true, verifiedAt = os.clock() }
         return true, false
     end
-    setStatus(true, "loading %s animations and sounds (the menu pauses for a few seconds)...", skin)
+    if CFG.defFields then
+        if worldGone() then return false, true end
+        if not S.defIndex then return false, true end
+        local writes, why, soon = Defs.fieldApply(from, skin)
+        if not writes then
+            local t = os.clock()
+            S.defLogAt = S.defLogAt or {}
+            if t - (S.defLogAt[weapon] or -1000) >= 60 then
+                S.defLogAt[weapon] = t
+                log("definition fields %s -> %s: %s", from, skin, tostring(why))
+            end
+            return false, soon == true
+        end
+        S.over[weapon] = {
+            kind = "def", skin = skin, from = from,
+            writes = writes, gen = gen, verifiedAt = os.clock(),
+        }
+        log("definition fields %s -> %s (%d fields)", from, skin, #writes)
+        writeJournal()
+        setStatus(true, "%s is on %s with its animations, sounds and icon", skin, weapon)
+        return true, false
+    end
+    if not CFG.animSwap then return false, false end
+    if worldGone() then return false, true end
+    -- Weapons the player is not carrying have no live ClientViewModel: skip quietly instead
+    -- of flashing "loading ..." on the status line every retry.
+    if not VmAnim.hasVm(weapon, from) then
+        -- Not carried right now: retry quietly (log at most once a minute per weapon so a
+        -- lobby with 15+ unequipped picks cannot bury the log or stall the other weapons).
+        local t = os.clock()
+        S.animLogAt = S.animLogAt or {}
+        if t - (S.animLogAt[weapon] or -1000) >= 60 then
+            S.animLogAt[weapon] = t
+            log("animation redirect %s -> %s: no live viewmodel for %s yet", from, skin, weapon)
+        end
+        return false, true
+    end
+    setStatus(true, "loading %s animations and sounds...", skin)
     S.uiDirty = true
     pause(0.05)
-    local writes, why = Defs.redirect(from, skin)
-    if not writes then
-        setStatus(false, "%s: %s", skin, why)
-        log("definition redirect %s -> %s failed: %s", from, skin, why)
-        return false, why == "definitions not loaded yet"
+    if S.stopReq then return false, false end
+    if worldGone() then return false, true end
+    local res, why, soon = VmAnim.apply(weapon, from, skin, prev)
+    if not res then
+        why = tostring(why)
+        -- Picked weapons the player is not carrying have no live viewmodel yet: keep it to the
+        -- log instead of leaving an error on the status line every retry.
+        if string.find(why, "no live viewmodel", 1, true) then
+            log("animation redirect %s -> %s: %s", from, skin, why)
+        else
+            setStatus(false, "%s: %s", skin, why)
+            log("animation redirect %s -> %s failed: %s", from, skin, why)
+        end
+        return false, soon == true
     end
-    log("definition redirect %s -> %s (%d entries)", from, skin, #writes)
-    S.over[weapon] = { skin = skin, from = from, writes = writes, verifiedAt = os.clock() }
+    S.over[weapon] = {
+        kind = "anim", skin = skin, from = from,
+        writes = res.writes, reloads = res.reloads, noop = res.noop == true,
+        gen = gen,
+        verifiedAt = os.clock(),
+    }
+    log("animation redirect %s -> %s (%d entries)", from, skin, #res.writes)
     writeJournal()
-    setStatus(true, "%s is on %s with its animations and sounds - respawn to see it", skin, weapon)
+    setStatus(true, "%s is on %s with its animations and sounds", skin, weapon)
     return true, false
 end
 
 function Core.reconcile(force)
-    local changed = force
+    -- Track only real mutations: a force pass caused by a weapon switch must not rewrite
+    -- the journal or rebuild the model when every pick already sits where it belongs.
+    local changed = false
+    -- Legacy per-instance animation redirect only. With defFields on, animations/sounds ride
+    -- the definition itself, so the periodic findgc viewmodel scan (~1.6 s stall every 15 s
+    -- and on every weapon switch) is dead weight and stays off.
+    if CFG.animSwap and not CFG.defFields and not S.stopReq and not worldGone() then
+        local now0 = os.clock()
+        -- Event-driven heap scan: observeHeld flags S.animNeedScan the moment the game
+        -- parents a (different) viewmodel into workspace.ViewModels.FirstPerson (weapon
+        -- switch, spawn, rebuild). The 15 s fallback only runs while something is held or
+        -- already redirected, so an empty lobby never pays a 1.4 s findgc.
+        local due = now0 - (S.animRefreshAt or -100) >= 15
+        local held = S.fpHeld or next(S.over) ~= nil
+        local switched = S.animNeedScan
+        if switched or (due and held and S.animScan ~= nil) then
+            S.animNeedScan = nil
+            S.animRefreshAt = now0
+            -- A viewmodel change means the player just switched/spawned a weapon: the new
+            -- animator is in the fresh scan, so retry every pick now instead of waiting
+            -- out a backoff that was armed while the old viewmodel was still cached.
+            if switched then
+                for w in pairs(S.desired) do S.defRetry[w] = nil end
+            end
+            VmAnim.liveVms(true)
+        end
+    end
     local desired = {}
     for w, s in pairs(S.desired) do desired[w] = s end
+
+    -- A weapon currently in the player's hands must not have its templates or definition
+    -- fields rewritten underneath the live viewmodel (that was the "applied without a
+    -- re-equip" glitch). Defer it: observeHeld flags heldChanged the moment the game swaps
+    -- or holsters the viewmodel, and the next reconcile applies it cleanly.
+    local heldW = S.stopReq and nil or S.heldWeapon
+    local function noticeHeld(w, skin)
+        if heldW ~= w then return false end
+        S.heldNotice = S.heldNotice or {}
+        local tag = tostring(skin)
+        if S.heldNotice[w] ~= tag then
+            S.heldNotice[w] = tag
+            setStatus(true, "%s is in your hands - switch weapons to load %s", w, skin)
+            log("%s: %s waits for a weapon switch (in hand)", w, skin)
+        end
+        return true
+    end
 
     local drop = {}
     for w, ap in pairs(S.applied) do
@@ -2248,8 +2407,11 @@ function Core.reconcile(force)
         if desired[w] ~= ov.skin then drop[w] = true end
     end
     for w in pairs(drop) do
-        Core.restore(w)
-        changed = true
+        if heldW ~= w then
+            if S.heldNotice then S.heldNotice[w] = nil end
+            Core.restore(w)
+            changed = true
+        end
     end
 
     -- Donor names are searched lazily inside donor(); no full tree walk before applying.
@@ -2257,17 +2419,20 @@ function Core.reconcile(force)
     local now = os.clock()
     for w, skin in pairs(desired) do
         if blocked(w, skin, force) then
-            if S.applied[w] or S.over[w] then
+            if heldW ~= w and (S.applied[w] or S.over[w]) then
                 Core.restore(w)
                 changed = true
             end
         elseif not S.applied[w] then
+            if not noticeHeld(w, skin) then
             local r = S.retry[w]
             if not r then
                 r = { attempts = 0, next = now }
                 S.retry[w] = r
             end
-            if force or (r.attempts < 10 and now >= r.next) then
+            -- A failing pick keeps its backoff even on force passes; otherwise every
+            -- weapon switch in a match re-attempted it (donor walks, journal churn).
+            if (force and r.attempts == 0) or (r.attempts < 10 and now >= r.next) then
                 if Core.apply(w, skin) then
                     S.retry[w] = { attempts = 0, next = now }
                 else
@@ -2277,25 +2442,46 @@ function Core.reconcile(force)
                 if S.unsafe[w] and S.retry[w] then S.retry[w].attempts = 10 end
                 changed = true
             end
+            end
         end
     end
 
     for w, skin in pairs(desired) do
-        if S.stopReq or not CFG.defSwap then break end
+        if S.stopReq or not (CFG.defSwap or CFG.animSwap or CFG.defFields) then break end
         if not blocked(w, skin, false) then
             local ap = S.applied[w]
             if not ap or ap.skin ~= skin then
-                if S.over[w] then
+                if not noticeHeld(w, skin) and S.over[w] then
                     Core.restoreOverride(w)
                     changed = true
                 end
             else
+                if S.heldNotice then S.heldNotice[w] = nil end
                 local ov = S.over[w]
-                local on = ov ~= nil and ov.skin == skin and ov.from == defKey(w) and Defs.stillApplied(ov.writes)
-                if on and ov.stale then on = false end
+                local on
+                if ov and ov.kind == "def" then
+                    local apw = S.applied[w]
+                    on = ov.skin == skin and ov.from == defKey(w)
+                        and ov.gen == (apw and apw.a or 0)
+                        and (ov.noop or Defs.fieldIs(ov.from, ov.skin))
+                    if ov then ov.stale = not on end
+                elseif ov and ov.kind == "anim" then
+                    local apw = S.applied[w]
+                    on = ov.skin == skin and ov.from == defKey(w)
+                        and ov.gen == (apw and apw.a or 0)
+                        and VmAnim.stillApplied(ov)
+                        and (ov.noop or VmAnim.vmAlive(ov))
+                    if ov then ov.stale = not on end
+                else
+                    on = ov ~= nil and ov.skin == skin and ov.from == defKey(w) and Defs.stillApplied(ov.writes)
+                    if on and ov.stale then on = false end
+                end
                 if not on then
                     local fails = S.defFails[w] or 0
                     local due = S.defRetry[w] or now
+                    -- Per-weapon backoff only. The old shared probe window armed on every
+                    -- missing viewmodel blocked every weapon after it in pairs() order, so two
+                    -- unequipped picks (Crossbow/Shotgun) starved all the carried weapons.
                     if (force and fails == 0) or now >= due then
                         local ok, soon = Core.applyDefs(w, skin)
                         if ok then
@@ -2303,7 +2489,12 @@ function Core.reconcile(force)
                             S.defRetry[w] = now
                         else
                             S.defFails[w] = fails + 1
-                            S.defRetry[w] = os.clock() + (fails >= 2 and 120 or (soon and 10 or 30))
+                            if soon then
+                                -- The viewmodel/definition is not built yet: check back shortly.
+                                S.defRetry[w] = os.clock() + (fails <= 1 and 0.6 or 2.5)
+                            else
+                                S.defRetry[w] = os.clock() + (fails >= 2 and 120 or 30)
+                            end
                         end
                         changed = true
                     end
@@ -2331,8 +2522,17 @@ function Core.reset(why)
     S.retry = {}
     S.defRetry = {}
     S.defFails = {}
+    S.animInfo = {}
+    S.animScan = nil
+    S.animProbeAt = nil
+    S.animRefreshAt = nil
+    S.animLogAt = nil
     S.folders = {}
-    S.fpB, S.fpE = 0, 0
+    S.fpSig = nil
+    S.fpHeld = nil
+    S.heldWeapon = nil
+    S.heldNotice = nil
+    S.animNeedScan = nil
     S.donors = nil
     S.donorSearched = nil
     S.donorsAt = 0
@@ -3451,6 +3651,161 @@ function Defs.restore(writes)
     end
 end
 
+-- Menu / pick-screen images. ItemLibrary.GetViewModelImage(name, skin) resolves the weapon's
+-- definition through ViewModels[name] (or ViewModels[skin.Name] when an owned skin is equipped)
+-- and returns its Image / ImageHighResolution string. Redirect only those string slots of the
+-- source definition to the picked skin's image pointers. Both strings stay referenced by the
+-- registry tables, so the write is a plain old->old pointer swap in an existing hash node.
+local IMG_FIELDS = { "Image", "ImageHighResolution" }
+
+function Defs.imageSwap(fromName, toName)
+    local qf = Defs.fastSlots(fromName)
+    local qt = qf and Defs.fastSlots(toName)
+    if not qf or not qt then return nil end
+    local fi, ti = qf[1], qt[1]
+    if fi.kind < 1 or ti.kind < 1 then return nil end
+    local writes = nil
+    for i = 1, #IMG_FIELDS do
+        local key = IMG_FIELDS[i]
+        local nf, vf, _, ktf = tfind(fi.value, key)
+        local nt, vt, _, ktt = tfind(ti.value, key)
+        if nf and nt and vf ~= vt and ktf == 5 and ktt == 5
+            and rp(nf) == vf and rp(nt) == vt and gctt(vf) == 5 and gctt(vt) == 5
+            and Defs.slotIs(nf, key) and Defs.slotIs(nt, key) then
+            wp(nf, vt)
+            writes = writes or {}
+            writes[#writes + 1] = { slot = nf, orig = vf, value = vt, name = key }
+        end
+    end
+    return writes
+end
+
+function Defs.imageRestore(writes)
+    if type(writes) ~= "table" then return end
+    for i = #writes, 1, -1 do
+        local w = writes[i]
+        if okp(w.slot) and rp(w.slot) == w.value and Defs.slotIs(w.slot, w.name) then
+            wp(w.slot, w.orig)
+        end
+    end
+end
+
+-- Definition field redirect: the game builds every ClientViewModel by reading
+-- ItemLibrary.ViewModels[name] and taking Animations / RootPartOffset / Image /
+-- ImageHighResolution straight out of that table (ViewModelAnimator.new reads
+-- Info.Animations, ClientViewModel.new reads Info.RootPartOffset, GetViewModelImage
+-- reads Info.Image). Copying just those four field values from the picked skin's
+-- definition into the base weapon's definition — one way, field by field, the
+-- definition table itself never swapped — makes every viewmodel the game builds
+-- afterwards load the skin's tracks, sound/effect callbacks, offsets and icon
+-- natively. This is the technique the working Matcha changer uses; no registry-table
+-- swap (that froze the client) and no live-viewmodel race.
+local DEF_FIELDS = {
+    { key = "Animations", tt = 6 },
+    { key = "RootPartOffset", tt = 8 }, -- CFrame userdata
+    { key = "Image", tt = 5 },
+    { key = "ImageHighResolution", tt = 5 },
+}
+
+local function defStore()
+    local st = _G.RivalsDefFields
+    if type(st) ~= "table" or st.job ~= game.JobId or type(st.recs) ~= "table" then
+        st = { job = game.JobId, recs = {} }
+        _G.RivalsDefFields = st
+    end
+    return st.recs
+end
+
+-- An original pointer can only be written back while the object it points at still
+-- looks alive: the base's own Animations table may have been collected after we
+-- replaced it, and pointing the definition back at freed memory would crash the game.
+local function fieldOrigOk(key, ptr, tt)
+    if not okp(ptr) or gctt(ptr) ~= tt then return false end
+    if key == "Animations" then
+        return tlsz(ptr) ~= nil and (tfind(ptr, "Idle") or tfind(ptr, "Equip") or tfind(ptr, "Shoot1")) ~= nil
+    end
+    return true
+end
+
+-- Copies the four fields from the skin definition (`toName`) into the base definition
+-- (`fromName`). Returns the list of fields written (empty when they already match),
+-- or nil, why, retrySoon when nothing could be applied.
+function Defs.fieldApply(fromName, toName)
+    if not S.defIndex or not L.tNode then return nil, "definition index not ready", true end
+    local qf = Defs.fastSlots(fromName)
+    local qt = qf and Defs.fastSlots(toName)
+    if not qf or not qt then return nil, "definition index stale", true end
+    local fi, ti = qf[1], qt[1]
+    if fi.kind < 1 or ti.kind < 1 then return nil, "not a skin definition", false end
+    local recs = defStore()
+    local old = recs[fromName]
+    local oldFields = (old and type(old.fields) == "table") and old.fields or {}
+    local plans, newFields, writes, matched = {}, {}, {}, 0
+    for i = 1, #DEF_FIELDS do
+        local fd = DEF_FIELDS[i]
+        local key, tt = fd.key, fd.tt
+        local nf, vf, vttF, kf = tfind(fi.value, key)
+        local nt, vt, vttT, kt = tfind(ti.value, key)
+        if nf and nt and kf == 5 and kt == 5
+            and rp(nf) == vf and rp(nt) == vt
+            and okp(vf) and okp(vt)
+            and vttF == tt and vttT == tt
+            and gctt(vf) == tt and gctt(vt) == tt
+            and Defs.slotIs(nf, key) and Defs.slotIs(nt, key) then
+            local prev = oldFields[key]
+            local orig = (prev and prev.slot == nf and prev.cur == vf) and prev.orig or vf
+            matched += 1
+            newFields[key] = { slot = nf, orig = orig, cur = vt, tt = tt }
+            if vf ~= vt then
+                plans[#plans + 1] = { slot = nf, value = vt }
+                writes[#writes + 1] = { slot = nf, orig = orig, value = vt, name = key }
+            end
+        end
+    end
+    if matched == 0 then return nil, "no matching fields", false end
+    for i = 1, #plans do
+        local p = plans[i]
+        wp(p.slot, p.value)
+    end
+    recs[fromName] = { dst = fromName, skin = toName, fields = newFields }
+    return writes
+end
+
+function Defs.fieldIs(fromName, skin)
+    if type(fromName) ~= "string" then return false end
+    local recs = defStore()
+    local rec = recs[fromName]
+    if not rec or rec.skin ~= skin or type(rec.fields) ~= "table" then return false end
+    for key, f in pairs(rec.fields) do
+        if not okp(f.slot) or rp(f.slot) ~= f.cur or not Defs.slotIs(f.slot, key) then return false end
+    end
+    return true
+end
+
+function Defs.fieldUndo(fromName)
+    local recs = defStore()
+    local rec = recs[fromName]
+    if not rec then return 0 end
+    local n, skipped = 0, nil
+    if type(rec.fields) == "table" then
+        for key, f in pairs(rec.fields) do
+            if okp(f.slot) and rp(f.slot) == f.cur and Defs.slotIs(f.slot, key) then
+                if f.orig == f.cur or fieldOrigOk(key, f.orig, f.tt) then
+                    if f.orig ~= f.cur then wp(f.slot, f.orig) end
+                    n += 1
+                else
+                    skipped = key
+                end
+            end
+        end
+    end
+    recs[fromName] = nil
+    if skipped then
+        log("definition fields %s: %s keeps the skin's pointer (original no longer readable)", tostring(fromName), skipped)
+    end
+    return n
+end
+
 function Defs.rebuilt(ov)
     strCache = {}
     local mine = {}
@@ -3472,12 +3827,11 @@ function Defs.harvestOwners(seed)
         -- Skin definitions carry Animations (kind 3 or 7); the shop/display registry (5) does not.
         if k > 0 and k % 4 >= 2 then defStart = slots[i] end
     end
-    if not start then
+    if not start and not defStart then
         log("harvest: no skin definition slot for %s (%d candidates)", seed, #slots)
         return 0
     end
-    local ktt = rb(start.slot + 28) % 16
-    local count = 0
+    local count, indexed = 0, 0
     local function walk(anchor, visit)
         local aktt = rb(anchor.slot + 28) % 16
         local function step(n)
@@ -3508,30 +3862,279 @@ function Defs.harvestOwners(seed)
         end
     end
     -- Pass 1: shop registry -> skin owner map (name -> weapon).
-    walk(start, function(n, name, val)
-        local item = tfindString(val, "ItemName")
-        if item then
-            S.learned[name] = item
-            count += 1
-        end
-    end)
-    if count > 0 then saveLearned() end
+    if start then
+        walk(start, function(n, name, val)
+            local item = tfindString(val, "ItemName")
+            if item then
+                S.learned[name] = item
+                count += 1
+            end
+        end)
+        if count > 0 then saveLearned() end
+    end
     -- Pass 2: weapon definition registry -> flat index of every key (weapon defaults and
-    -- skins alike), so picks never pay a getgc heap scan (~1.5 s) on click. Stale entries
-    -- are rejected by Defs.fastSlots and fall back to a fresh scan.
+    -- skins alike), so picks and pick-screen images never pay a getgc heap scan (~1.5 s).
+    -- Stale entries are rejected by Defs.fastSlots and fall back to a fresh scan.
     if defStart then
         S.defIndex = S.defIndex or {}
         S.defRefs = { defStart.slot, defStart.slot }
         walk(defStart, function(n, name, val, vt)
             if not S.defIndex[name] then
                 local kind = Defs.defKind(val)
-                if kind ~= nil and L.tNode then S.defIndex[name] = { slot = n, value = val, vtt = vt, kind = kind } end
+                if kind ~= nil and L.tNode then
+                    S.defIndex[name] = { slot = n, value = val, vtt = vt, kind = kind }
+                    indexed += 1
+                end
             end
         end)
         S.defPreloaded = true
     end
-    if count == 0 then log("harvest: %s definition keys: %s", seed, keysOf(start.value)) end
-    return count
+    if count == 0 and start then log("harvest: %s definition keys: %s", seed, keysOf(start.value)) end
+    return count > 0 and count or indexed
+end
+
+-- Per-instance animation/sound redirect for live ClientViewModels.
+-- 2026-12-27: swapping registry-table values (Defs.pair) froze the client. Instead, for the
+-- local player's live VM of a weapon we repoint only instance fields:
+--   ClientViewModel.Info                    -> ItemLibrary.ViewModels[skin]
+--   ViewModelAnimator._viewmodel_animations -> that definition's Animations table
+--   ViewModelAnimator._animations_loaded    -> false
+-- ClientViewModel.Update calls SetParent -> Animator:LoadAnimations() on the next frame, which
+-- rebuilds the tracks from AnimationLibrary.Info[animationName] (animation ids, SoundCallback
+-- and EffectCallback all keyed by the new names). Old->old pointer swaps only; no table is
+-- resized, rehashed or collected (the registry keeps both definition tables alive).
+local VMA_ANCHOR = "_viewmodel_animations"
+
+local function vmaNodeOk(n)
+    local kp = rp(n + 16)
+    return okp(kp) and gctt(kp) == rb(n + 28) % 16
+end
+
+function VmAnim.scan()
+    local out = {}
+    local ok, hits = pcall(findgc, VMA_ANCHOR, { _animations_loaded = "boolean" })
+    if not ok or type(hits) ~= "table" then return out end
+    local seen = {}
+    for i = 1, #hits do
+        local h = hits[i]
+        local anchor = type(h) == "table" and h.addr or nil
+        if type(anchor) == "number" and anchor % 8 == 0 and okp(anchor) then
+            local animNode, loadedNode, vmPtr
+            for d = -40, 40 do
+                local n = anchor + d * 32
+                if vmaNodeOk(n) then
+                    local nm = tstr(rp(n + 16))
+                    if nm == "_viewmodel_animations" then
+                        animNode = animNode or n
+                    elseif nm == "_animations_loaded" then
+                        loadedNode = loadedNode or n
+                    elseif nm == "ClientViewModel" and rb(n + 12) % 16 == 6 then
+                        local v = rp(n)
+                        if okp(v) then vmPtr = v end
+                    end
+                end
+            end
+            if animNode and loadedNode and vmPtr and okp(vmPtr) and not seen[vmPtr] then
+                seen[vmPtr] = true
+                if not L.tNode then Defs.calibrate(vmPtr, "Name") end
+                local name = tfindString(vmPtr, "Name")
+                local infoNode, infoVal, infoTT = tfind(vmPtr, "Info")
+                if name and name ~= "" and infoNode and infoTT == 6 and okp(infoVal) then
+                    out[#out + 1] = {
+                        vm = vmPtr, name = name,
+                        infoSlot = infoNode, info = infoVal,
+                        animSlot = animNode, anims = rp(animNode),
+                        loadedSlot = loadedNode,
+                    }
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- ItemLibrary.ViewModels[skin] definition table + its Animations table. Cached per world;
+-- Defs.slots validates the registry slot still holds the table before the cache is reused.
+function VmAnim.skinDef(skin)
+    local world = S.world or 0
+    local c = S.animInfo[skin]
+    if c and c.world == world and rp(c.slot) == c.info and Defs.slotIs(c.slot, skin) then
+        return c.info, c.anims
+    end
+    local slots = Defs.slots(skin)
+    for i = 1, #slots do
+        local e = slots[i]
+        if e.kind % 4 >= 2 then
+            local anims = tfindTable(e.value, "Animations")
+            if okp(anims) then
+                S.animInfo[skin] = { world = world, slot = e.slot, info = e.value, anims = anims }
+                return e.value, anims
+            end
+        end
+    end
+    S.animInfo[skin] = nil
+    return nil
+end
+
+-- Short-lived scan cache: one reconcile pass checks every picked weapon, and each findgc
+-- heap scan costs ~1.4s. Validity of every slot is re-checked with Defs.slotIs before a write.
+-- Cached as long as the world lives: reconcile decides when a fresh heap scan is worth its
+-- ~1.4 s cost (FirstPerson viewmodel change or the 15 s fallback). Reads never rescan by age.
+function VmAnim.liveVms(force)
+    local c = S.animScan
+    if not force and c and c.world == (S.world or 0) then return c.list end
+    local list = VmAnim.scan()
+    S.animScan = { world = S.world or 0, at = os.clock(), list = list }
+    return list
+end
+
+function VmAnim.hasVm(weapon, fromName)
+    local wantName = { [weapon] = true }
+    if fromName and fromName ~= "" then wantName[fromName] = true end
+    local vms = VmAnim.liveVms()
+    for i = 1, #vms do
+        if wantName[vms[i].name] then return true end
+    end
+    return false
+end
+
+-- True while every viewmodel patched by this record is still in the live VM scan.
+function VmAnim.vmAlive(ov)
+    local writes = ov and ov.writes
+    if type(writes) ~= "table" or #writes == 0 then return true end
+    local vms = VmAnim.liveVms()
+    local live = {}
+    for i = 1, #vms do live[vms[i].vm] = true end
+    for i = 1, #writes do
+        local w = writes[i]
+        if w.vm and not live[w.vm] then return false end
+    end
+    return true
+end
+
+function VmAnim.apply(weapon, fromName, skin, prevOv)
+    local dm = game.Address or 0
+    if dm == 0 or ((S.world or 0) ~= 0 and dm ~= S.world) then
+        return nil, "world changed", true
+    end
+    local wantName = { [weapon] = true }
+    if fromName and fromName ~= "" then wantName[fromName] = true end
+    -- Reconcile refreshes the scan once per window before any weapon is processed; reuse that
+    -- snapshot instead of forcing a 1.4s heap scan per weapon.
+    local vms = VmAnim.liveVms()
+    -- Undo the record being replaced against this same fresh snapshot: never write to a
+    -- viewmodel that is no longer alive.
+    if prevOv and prevOv.kind == "anim" and type(prevOv.writes) == "table" and #prevOv.writes > 0 then
+        VmAnim.undoWith(prevOv, vms)
+        -- Re-read the fields we just restored so the "orig" saved below is the real default.
+        for i = 1, #vms do
+            local vm = vms[i]
+            if okp(vm.infoSlot) and Defs.slotIs(vm.infoSlot, "Info") and rb(vm.infoSlot + 12) % 16 == 6 then
+                vm.info = rp(vm.infoSlot)
+            end
+            if okp(vm.animSlot) and Defs.slotIs(vm.animSlot, "_viewmodel_animations") and rb(vm.animSlot + 12) % 16 == 6 then
+                vm.anims = rp(vm.animSlot)
+            end
+        end
+    end
+    local found = 0
+    for i = 1, #vms do
+        if wantName[vms[i].name] then found += 1 end
+    end
+    if found == 0 then return nil, "no live viewmodel for " .. weapon .. " yet", true end
+    local info, anims = VmAnim.skinDef(skin)
+    if not info then return nil, "skin definition not loaded yet", true end
+    local writes, reloads = {}, {}
+    local matched = 0
+    for i = 1, #vms do
+        local vm = vms[i]
+        if wantName[vm.name] then
+            if vm.info == info and vm.anims == anims then
+                matched += 1
+            elseif Defs.slotIs(vm.infoSlot, "Info")
+                and Defs.slotIs(vm.animSlot, "_viewmodel_animations")
+                and Defs.slotIs(vm.loadedSlot, "_animations_loaded")
+                and rb(vm.infoSlot + 12) % 16 == 6
+                and rb(vm.animSlot + 12) % 16 == 6
+                and rb(vm.loadedSlot + 12) % 16 == 1 then
+                local origInfo, origAnims = vm.info, vm.anims
+                local origLoaded = rp(vm.loadedSlot)
+                if origInfo ~= info then
+                    wp(vm.infoSlot, info)
+                    writes[#writes + 1] = { vm = vm.vm, slot = vm.infoSlot, orig = origInfo, value = info, name = "Info" }
+                end
+                if origAnims ~= anims then
+                    wp(vm.animSlot, anims)
+                    writes[#writes + 1] = { vm = vm.vm, slot = vm.animSlot, orig = origAnims, value = anims, name = "_viewmodel_animations" }
+                end
+                wp(vm.loadedSlot, 0)
+                reloads[#reloads + 1] = { vm = vm.vm, slot = vm.loadedSlot, orig = origLoaded, name = "_animations_loaded" }
+                matched += 1
+            end
+        end
+    end
+    if matched == 0 then return nil, "viewmodel fields not writable", false end
+    return { writes = writes, reloads = reloads, noop = #writes == 0 }
+end
+
+-- Cheap check (no heap scan): the slots still hold what we wrote and still carry our keys.
+function VmAnim.stillApplied(ov)
+    if not ov or type(ov) ~= "table" then return false end
+    if ov.noop then return true end
+    local writes = ov.writes
+    if type(writes) ~= "table" or #writes == 0 then return false end
+    for i = 1, #writes do
+        local w = writes[i]
+        if not okp(w.slot) or rp(w.slot) ~= w.value then return false end
+        if w.name and not Defs.slotIs(w.slot, w.name) then return false end
+    end
+    local reloads = ov.reloads
+    if type(reloads) == "table" then
+        for i = 1, #reloads do
+            local r = reloads[i]
+            if not okp(r.slot) or not Defs.slotIs(r.slot, r.name or "_animations_loaded") then return false end
+        end
+    end
+    return true
+end
+
+function VmAnim.undoWith(ov, vms)
+    if type(ov) ~= "table" then return 0 end
+    local live = {}
+    if type(vms) == "table" then
+        for i = 1, #vms do live[vms[i].vm] = true end
+    end
+    local n = 0
+    local writes = ov.writes
+    if type(writes) == "table" then
+        for i = #writes, 1, -1 do
+            local w = writes[i]
+            if okp(w.slot) and rp(w.slot) == w.value and (not w.name or Defs.slotIs(w.slot, w.name))
+                and (not w.vm or live[w.vm]) then
+                wp(w.slot, w.orig)
+                n += 1
+            end
+        end
+    end
+    -- Force the game to reload the tracks for the restored definition on its next Update.
+    local reloads = ov.reloads
+    if type(reloads) == "table" then
+        for i = #reloads, 1, -1 do
+            local r = reloads[i]
+            if okp(r.slot) and Defs.slotIs(r.slot, r.name or "_animations_loaded")
+                and (not r.vm or live[r.vm]) then
+                wp(r.slot, 0)
+            end
+        end
+    end
+    return n
+end
+
+function VmAnim.undo(ov)
+    if type(ov) ~= "table" then return 0 end
+    local writes = ov.writes
+    if type(writes) ~= "table" or #writes == 0 then return 0 end
+    return VmAnim.undoWith(ov, VmAnim.scan())
 end
 
 local Inv = { list = 0, searchedAt = -1000, wait = 30, suspect = false, ok = false, entries = {} }
@@ -3703,19 +4306,31 @@ end
 local function observeHeld(changed)
     local ws = game:GetService("Workspace")
     local fp = findChild(findChild(ws and ws.Address or 0, "ViewModels"), "FirstPerson")
-    local h = readVec(fp)
-    if not h then return end
-    if h.b == S.fpB and h.e == S.fpE then return end
-    S.fpB, S.fpE = h.b, h.e
+    local raw = kids(fp)
+    if not raw then
+        S.heldWeapon = nil
+        return false
+    end
+    -- FirstPerson holds the live first-person viewmodel's Model children (arms, ItemVisual,
+    -- attachments). Their addresses change the moment the game parents a different
+    -- ClientViewModel there: weapon switch, spawn, arena rebuild. That is the cheap signal
+    -- to rescan for the new ViewModelAnimator instead of waiting on a slow timer.
+    local sig = tostring(#raw)
+    for i = 1, #raw do sig = sig .. ":" .. tostring(raw[i]) end
+    if sig == S.fpSig then return false end
+    S.fpSig = sig
+    S.fpHeld = #raw > 0
     local wset = {}
     for i = 1, #S.weapons do wset[S.weapons[i]] = true end
     local list = children(fp)
+    local heldNow = nil
     for i = 1, #list do
         local name = list[i].name
         local a = string.find(name, " - ", 1, true)
         if a then
             local b = string.find(name, " - ", a + 3, true)
             local weapon = b and string.sub(name, a + 3, b - 1) or string.sub(name, a + 3)
+            if not heldNow and weapon ~= "" then heldNow = weapon end
             if wset[weapon] then
                 local cosmetic = b and string.sub(name, b + 3) or ""
                 if cosmetic == weapon then cosmetic = "" end
@@ -3727,6 +4342,13 @@ local function observeHeld(changed)
             end
         end
     end
+    -- Model.Name = "<player> - <weapon> - <skin>": the middle segment is the weapon in hand.
+    -- nil means nothing is held (lobby, holstered, or between weapons).
+    S.heldWeapon = heldNow
+    S.heldChanged = true
+    if #raw == 0 then return false end
+    if CFG.animSwap and not CFG.defFields then S.animNeedScan = true end
+    return true
 end
 
 local function finalize()
@@ -3771,11 +4393,26 @@ local function settled()
     for w, skin in pairs(S.desired) do
         local ap = S.applied[w]
         if not ap or ap.skin ~= skin then return false end
-        -- Definition swaps are off: S.over stays empty by design, so requiring it here
-        -- would keep the tool "settling" forever and overwrite the status every tick.
-        if CFG.defSwap then
+        -- An "on" pick is only settled once its redirect record (per-instance animation swap or
+        -- the legacy definition swap) is live. Otherwise the UI would flash the model-only badge
+        -- while the redirect is still loading.
+        if CFG.defFields then
+            local ov = S.over[w]
+            if not ov or ov.kind ~= "def" or ov.skin ~= skin or ov.stale then return false end
+        elseif CFG.defSwap then
             local ov = S.over[w]
             if not ov or ov.skin ~= skin or ov.stale then return false end
+        elseif CFG.animSwap then
+            local ov = S.over[w]
+            if ov then
+                if ov.skin ~= skin or ov.stale then return false end
+            elseif S.animScan and S.animScan.world == (S.world or 0) then
+                -- No viewmodel for this weapon was found yet: there is nothing to redirect
+                -- until the player actually holds it, so it must not hold the tool in "settling".
+                for i = 1, #S.animScan.list do
+                    if S.animScan.list[i].name == w then return false end
+                end
+            end
         end
     end
     for _, kind in ipairs({ "charm", "finisher" }) do
@@ -3808,6 +4445,11 @@ local function forgetWorld()
     S.defIndex = nil
     S.defPreloaded = nil
     S.defRefs = nil
+    S.animInfo = {}
+    S.animScan = nil
+    S.animProbeAt = nil
+    S.animRefreshAt = nil
+    S.animLogAt = nil
     S.donors = nil
     S.donorSearched = nil
     S.donorsAt = 0
@@ -3817,7 +4459,9 @@ local function forgetWorld()
     S.equipped = {}
     S.invWeapons = {}
     S.folders = {}
-    S.fpB, S.fpE = 0, 0
+    S.fpSig = nil
+    S.fpHeld = nil
+    S.animNeedScan = nil
     S.catalogGrew = false
     S.ownersTried = false
     S.ownerTries = 0
@@ -4031,7 +4675,7 @@ local function tick()
     -- Fresh world after a teleport: S.learned already knows every skin, so the harvest block
     -- above is skipped and S.defIndex is nil again. Rebuild the definition index once, during
     -- the settling hold, instead of letting the first pick pay the getgc scan.
-    if CFG.defSwap and not S.defIndex and not S.ownersRetryAt and now - (S.defIndexAt or -100) >= 8 and #S.skins > 0 then
+    if (CFG.defSwap or CFG.imgSwap or CFG.defFields) and not S.defIndex and not S.ownersRetryAt and now - (S.defIndexAt or -100) >= 8 and #S.skins > 0 then
         local seed = nil
         for i = 1, #S.skins do
             local si = S.skins[i]
@@ -4089,9 +4733,22 @@ local function tick()
         if timed("inventory read", readInventory, true) then observeInventory(changed) else S.invWeapons = {} end
     end
     observeHeld(changed)
+    if S.heldChanged then
+        -- Weapon switched / holstered / spawned: retry picks that were deferred.
+        S.heldChanged = nil
+        force = true
+    end
+    if S.animNeedScan then force = true end
     for i = 1, #changed do
         local w = changed[i]
         S.defFails[w] = nil
+        if S.desired[w] then
+            -- Equipped/held inventory moved: the viewmodel for this weapon may be brand new.
+            S.defRetry[w] = nil
+            S.animScan = nil
+            S.animProbeAt = nil
+            force = true
+        end
         if S.over[w] then force = true end
         if S.unsafe[w] then
             S.unsafe[w] = nil
@@ -4121,9 +4778,14 @@ local function tick()
             if not S.skinIndex[q.skin] then Core.scan() end
             force = true
         elseif q.cmd == "restore" then
-            Core.restore(q.weapon)
-            writeJournal()
-            setStatus(true, "%s restored", q.weapon)
+            if S.stopReq or S.heldWeapon ~= q.weapon then
+                Core.restore(q.weapon)
+                writeJournal()
+                setStatus(true, "%s restored", q.weapon)
+            else
+                -- In hand: let reconcile drop it the moment the weapon is holstered.
+                S.desiredChanged = true
+            end
         elseif q.cmd == "restoreall" then
             Core.restoreAll()
             writeJournal()
@@ -4165,7 +4827,7 @@ local function tick()
         S.verifySet = {}
         local vt0 = os.clock()
         for w, ov in pairs(S.over) do
-            if vset[w] and #ov.writes > 0 and os.clock() - (ov.verifiedAt or 0) > 8 then
+            if vset[w] and ov.kind ~= "anim" and ov.kind ~= "def" and #ov.writes > 0 and os.clock() - (ov.verifiedAt or 0) > 8 then
                 if Defs.rebuilt(ov) then
                     ov.stale = true
                     S.defFails[w] = 0
@@ -4433,6 +5095,12 @@ local function __installUI()
             math.floor(w[3] + (g[3] - w[3]) * m + 0.5),
         }
     end
+    -- Precomputed halo rings. Drawing.Color is cached by table identity in R.rect/R.out:
+    -- Color3 equality is false even for identical values on Matcha, so fresh colour
+    -- tables every frame would rewrite Color on every pooled shape each tick.
+    R.haloWin, R.haloWing = {}, {}
+    for i = 1, 22 do R.haloWin[i] = R.glow(i / 22) end
+    for i = 1, 16 do R.haloWing[i] = R.glow(i / 16) end
 
     -- ════════════════════════════════════════════════════════════════════════
     -- DRAWING PRIMITIVES (pooled; items not redrawn this frame are hidden once)
@@ -4503,8 +5171,7 @@ local function __installUI()
         if it.mode ~= 1 then it.mode = 1 it.d.Filled = true end
         if it.x ~= x or it.y ~= y then it.x, it.y = x, y it.d.Position = Vector2.new(x, y) end
         if it.w ~= w or it.h ~= h then it.w, it.h = w, h it.d.Size = Vector2.new(w, h) end
-        local col = Color3.fromRGB(c[1], c[2], c[3])
-        if it.col ~= col then it.col = col it.d.Color = col end
+        if it.col ~= c then it.col = c it.d.Color = Color3.fromRGB(c[1], c[2], c[3]) end
         if it.a ~= a then it.a = a it.d.Transparency = a end
         z = z or 60
         if it.z ~= z then it.z = z it.d.ZIndex = z end
@@ -4525,8 +5192,7 @@ local function __installUI()
         if it.mode ~= 2 then it.mode = 2 it.d.Filled = false end
         if it.x ~= x or it.y ~= y then it.x, it.y = x, y it.d.Position = Vector2.new(x, y) end
         if it.w ~= w or it.h ~= h then it.w, it.h = w, h it.d.Size = Vector2.new(w, h) end
-        local col = Color3.fromRGB(c[1], c[2], c[3])
-        if it.col ~= col then it.col = col it.d.Color = col end
+        if it.col ~= c then it.col = c it.d.Color = Color3.fromRGB(c[1], c[2], c[3]) end
         if it.a ~= a then it.a = a it.d.Transparency = a end
         thick = thick or 1
         if it.th ~= thick then it.th = thick it.d.Thickness = thick end
@@ -4551,8 +5217,7 @@ local function __installUI()
         local it = nextText()
         if it.x ~= x or it.y ~= y then it.x, it.y = x, y it.d.Position = Vector2.new(x, y) end
         if it.txt ~= s then it.txt = s it.d.Text = s end
-        local col = Color3.fromRGB(c[1], c[2], c[3])
-        if it.col ~= col then it.col = col it.d.Color = col end
+        if it.col ~= c then it.col = c it.d.Color = Color3.fromRGB(c[1], c[2], c[3]) end
         if it.a ~= a then it.a = a it.d.Transparency = a end
         z = z or 63
         if it.z ~= z then it.z = z it.d.ZIndex = z end
@@ -5198,7 +5863,10 @@ local function __installUI()
     end
 
     local function pvHide()
-        if PV.img then pcall(function() PV.img.Visible = false end) end
+        if PV.img and PV.imgVis then
+            PV.imgVis = false
+            pcall(function() PV.img.Visible = false end)
+        end
     end
 
     -- ── plan: what the current selection shows (target, not source) ──────────
@@ -5291,7 +5959,7 @@ local function __installUI()
 
     local function pvDraw()
         local plan = R.pv
-        if not plan then
+        if not plan or not UI.open then
             pvHide()
             PV.key = nil
             PV.dragging = false
@@ -5469,7 +6137,7 @@ local function __installUI()
         -- 4) the wing: whitish-lavender halo (same recipe as the window), black contour, 1px grey border, flat fill
         for i = 1, 16 do
             local f = i / 16
-            R.out(wx - i, wy - i, PW + i * 2, PH + i * 2, R.glow(f), 0.80 * (1 - f) * (1 - f) * (1 - f) + 0.018, 41, 1)
+            R.out(wx - i, wy - i, PW + i * 2, PH + i * 2, R.haloWing[i], 0.80 * (1 - f) * (1 - f) * (1 - f) + 0.018, 41, 1)
         end
         R.rect(wx - 1, wy - 1, PW + 2, PH + 2, PAL.black, 1, 46)
         R.rect(wx, wy, PW, PH, PAL.gray60, 1, 47)
@@ -5493,17 +6161,27 @@ local function __installUI()
         R.out(sx, sy, STAGE, STAGE, (hover and usingBoxes) and PAL.accent or PAL.gray60, 1, 51, 1)
 
         if img then
-            pcall(function()
-                if ready and gA > 0.06 then
-                    img.Position = Vector2.new(math.floor(ox + sx + 1 + 0.5), math.floor(oy + sy + 1 + 0.5))
-                    img.Size = Vector2.new(STAGE_IN, STAGE_IN)
-                    img.ZIndex = 58
-                    img.Transparency = gA
-                    img.Visible = true
-                else
-                    img.Visible = false
+            if ready and gA > 0.06 and UI.open then
+                local ix, iy = math.floor(ox + sx + 1 + 0.5), math.floor(oy + sy + 1 + 0.5)
+                if PV.imgX ~= ix or PV.imgY ~= iy then
+                    PV.imgX, PV.imgY = ix, iy
+                    pcall(function() img.Position = Vector2.new(ix, iy) end)
                 end
-            end)
+                if not PV.imgSized then
+                    PV.imgSized = true
+                    pcall(function() img.Size = Vector2.new(STAGE_IN, STAGE_IN) img.ZIndex = 58 end)
+                end
+                if not PV.imgT or math.abs(PV.imgT - gA) > 0.004 then
+                    PV.imgT = gA
+                    pcall(function() img.Transparency = gA end)
+                end
+                if not PV.imgVis then
+                    PV.imgVis = true
+                    pcall(function() img.Visible = true end)
+                end
+            else
+                pvHide()
+            end
         end
     end
 
@@ -6323,7 +7001,7 @@ local function __installUI()
         -- Purrly halo: whitish-lavender bloom of stacked 1px square outlines around the window
         for i = 1, 22 do
             local f = i / 22
-            R.out(-i, -i, WIN_W + i * 2, WIN_H + i * 2, R.glow(f), 0.86 * (1 - f) * (1 - f) * (1 - f) + 0.018, 40, 1)
+            R.out(-i, -i, WIN_W + i * 2, WIN_H + i * 2, R.haloWin[i], 0.86 * (1 - f) * (1 - f) * (1 - f) + 0.018, 40, 1)
         end
         R.out(-1, -1, WIN_W + 2, WIN_H + 2, PAL.accentHi, 0.82, 41, 1)
 
@@ -6519,7 +7197,21 @@ local function __installUI()
         R.sframe += 1
         R.tframe += 1
         R.sn, R.tn = 0, 0
-        if R.alpha <= 0.01 then pvHide() end
+        if not UI.open or R.alpha <= 0.01 then pvHide() end
+        if not UI.open and R.alpha <= 0.01 then
+            -- Closed and faded: only the toggle key matters. Skip every other poll/draw.
+            if R.poolLive then
+                R.poolLive = false
+                flushPools()
+            end
+            if not R.capturing and active and R.edge(CFG.toggleKey) then
+                UI.open = true
+                R.keys = { [CFG.toggleKey] = true }
+                saveUI()
+            end
+            return
+        end
+        R.poolLive = true
 
         captureStep()
         R.rankStep(now)
@@ -6533,19 +7225,26 @@ local function __installUI()
             return
         end
 
-        -- Keys polled every frame (edges consumed below or by the focused field)
+        -- Keys polled lazily: always toggle; esc/backspace/enter/slash only while the
+        -- menu is open; alphanumerics only while a text field has focus.
         local toggl = R.edge(CFG.toggleKey)
-        local idx = {}
-        idx[0x20] = R.edge(0x20)
-        idx[0x08] = R.edge(0x08)
-        idx[0x0D] = R.edge(0x0D)
-        idx[0x1B] = R.edge(0x1B)
-        idx[0xBF] = R.edge(0xBF)
-        for vk = 0x30, 0x39 do idx[vk] = R.edge(vk) end
-        for vk = 0x41, 0x5A do idx[vk] = R.edge(vk) end
+        local q = R.focusInput and R.inputsById[R.focusInput]
+        local idx = nil
+        if toggl then R.pendingToggle = true end
+        if UI.open or R.alpha > 0.01 then
+            idx = {}
+            idx[0x08] = R.edge(0x08)
+            idx[0x0D] = R.edge(0x0D)
+            idx[0x1B] = R.edge(0x1B)
+            idx[0xBF] = R.edge(0xBF)
+            if q then
+                idx[0x20] = R.edge(0x20)
+                for vk = 0x30, 0x39 do idx[vk] = R.edge(vk) end
+                for vk = 0x41, 0x5A do idx[vk] = R.edge(vk) end
+            end
+        end
 
         -- Toggle (Insert / bound key)
-        if toggl then R.pendingToggle = true end
         if R.pendingToggle then
             R.pendingToggle = false
             UI.open = not UI.open
@@ -6554,6 +7253,8 @@ local function __installUI()
                 R.popup, R.curCombo = nil, nil
                 R.modal = false
                 if SP then SP.cancelEdit() end
+                pvHide()
+                R.keys = { [CFG.toggleKey] = true }
             end
             saveUI()
         end
@@ -6909,12 +7610,16 @@ end)
 -- downloads the same file again; picks/settings come from disk and an old instance (if it
 -- somehow survived) stops itself at the top of the script.
 --
--- Hard-won rules for this loader (2026-12 crash investigation):
---   * No task.wait and no task.spawn. Matcha's task.wait can strand a thread forever and a
---     stranded loader thread was the suspected cause of the LuaVM crashing on manual restart.
+-- Hard-won rules for this loader (2026-12-27 freeze investigation):
+--   * NEVER call game:IsLoaded(). It is a bridge method call; landing while the client is
+--     still joining the new server wedges the client main thread and freezes the LuaVM.
+--     Every logged freeze (17:47, 18:03) stopped in the queued chunk before boot.txt got
+--     its "handler enter" line, right where the old handler called game:IsLoaded(); every
+--     successful handler entry (22 of them) ran with loaded=true. The tick loop already
+--     dropped IsLoaded for the same reason.
+--   * No task.wait and no task.spawn. Matcha's task.wait can strand a thread forever.
 --   * All waiting is done on RunService.Heartbeat callbacks; nothing blocks.
---   * Every step appends to rivals_skins/boot.txt so the next failed auto-run leaves a trail
---     instead of dying silently.
+--   * boot.txt is written FIRST, before any game access, so a wedge is easy to locate.
 pcall(function()
     if type(queue_on_teleport) ~= "function" then return end
     local oldJob = ""
@@ -6935,6 +7640,8 @@ local function boot(msg)
         if okr then pcall(appendfile, p, line) else pcall(writefile, p, line) end
     end)
 end
+
+boot("handler start")
 
 local function field(obj, name)
     local ok, v = pcall(function() return obj[name] end)
@@ -7025,67 +7732,69 @@ loadNow = function(why)
     boot("loaded ok: script running")
 end
 
-local function waitUntil(cond, maxFrames, label)
-    local rs = heartbeat()
-    if not rs then
-        boot("heartbeat unavailable -> loading now")
-        loadNow(label .. " (no heartbeat)")
-        return
-    end
-    local frames, done, conn = 0, false, nil
-    local okc, cerr = pcall(function()
-        conn = rs.Heartbeat:Connect(function()
-            if done then return end
-            frames += 1
-            local okp, hit = pcall(cond)
-            if (okp and hit) or frames >= maxFrames then
-                done = true
-                if conn then pcall(function() conn:Disconnect() end) end
-                conn = nil
-                boot(label .. " after " .. tostring(frames) .. " frame(s)")
-                local function go()
-                    local okk, e = pcall(loadNow, label)
-                    if not okk then boot("load call error: " .. tostring(e)) end
-                end
-                -- Matcha's task.defer is a documented no-op: using it here ate the reload
-                -- silently. Call loadNow directly so the queued loader actually runs.
-                go()
-            end
-        end)
-    end)
-    if not okc then
-        boot("heartbeat connect error: " .. tostring(cerr))
-        loadNow(label .. " (connect failed)")
-    end
-end
-
 local curAddr = tonumber(field(game, "Address")) or 0
 local curJob = tostring(field(game, "JobId") or "")
-local okLoad, loaded = pcall(function() return game:IsLoaded() end)
 boot("handler enter job=" .. curJob .. " addr=" .. string.format("%x", curAddr)
-    .. " oldJob=" .. tostring(OLD_JOB) .. " oldAddr=" .. string.format("%x", tonumber(OLD_ADDR) or 0)
-    .. " loaded=" .. tostring(okLoad and loaded or "?"))
+    .. " oldJob=" .. tostring(OLD_JOB) .. " oldAddr=" .. string.format("%x", tonumber(OLD_ADDR) or 0))
 
 if _G.__RIVALS_AUTORELOADED then boot("skip: already autorun in this vm"); return end
 if not isRivals() then boot("skip: not a rivals server"); return end
 
-local sameWorld = (OLD_ADDR > 0 and curAddr == OLD_ADDR) or (OLD_JOB ~= "" and curJob == OLD_JOB)
+-- Wait on the new world's Heartbeat instead of asking the client whether it finished
+-- loading. When waitLeave is true (handler ran inside the old DataModel) first wait for the
+-- address/job to change, then let the new world settle before loading the script.
+local function waitThenLoad(label, waitLeave, maxLeaveSeconds)
+    local rs = heartbeat()
+    if not rs then
+        boot(label .. ": heartbeat unavailable -> loading now")
+        local ok, e = pcall(loadNow, label .. " (no heartbeat)")
+        if not ok then boot("load call error: " .. tostring(e)) end
+        return
+    end
+    local oa = tonumber(OLD_ADDR) or 0
+    local t0 = os.clock()
+    local leftAt, leftFrame = (not waitLeave) and t0 or nil, 0
+    local n, finished, conn = 0, false, nil
+    local okc, cerr = pcall(function()
+        conn = rs.Heartbeat:Connect(function()
+            if finished then return end
+            n += 1
+            local now = os.clock()
+            if waitLeave and not leftAt then
+                local a = tonumber(field(game, "Address")) or 0
+                local j = tostring(field(game, "JobId") or "")
+                local changed = (oa > 0 and a > 0 and a ~= oa)
+                    or (OLD_JOB ~= "" and j ~= "" and j ~= OLD_JOB)
+                if changed then
+                    leftAt, leftFrame = now, n
+                elseif (now - t0) >= maxLeaveSeconds then
+                    leftAt, leftFrame = now, n
+                    boot(label .. ": world did not change after " .. tostring(maxLeaveSeconds) .. "s")
+                end
+            end
+            if leftAt and n >= leftFrame + 30 and (now - leftAt) >= 2.0 then
+                finished = true
+                if conn then pcall(function() conn:Disconnect() end) end
+                conn = nil
+                boot(label .. " after " .. tostring(n) .. " frame(s), settle " .. string.format("%.2f", now - leftAt) .. "s")
+                local ok, e = pcall(loadNow, label)
+                if not ok then boot("load call error: " .. tostring(e)) end
+            end
+        end)
+    end)
+    if not okc then
+        boot(label .. ": heartbeat connect error -> loading now (" .. tostring(cerr) .. ")")
+        local ok, e = pcall(loadNow, label .. " (connect failed)")
+        if not ok then boot("load call error: " .. tostring(e)) end
+    end
+end
+
+local sameWorld = (tonumber(OLD_ADDR) or 0) > 0 and curAddr == tonumber(OLD_ADDR)
+    or (OLD_JOB ~= "" and curJob == OLD_JOB)
 if sameWorld then
-    -- The handler ran inside the old DataModel (before the teleport finished). Wait for the
-    -- address/job to change, then load; the VM swap usually kills this thread anyway.
-    waitUntil(function()
-        local a = tonumber(field(game, "Address")) or 0
-        local j = tostring(field(game, "JobId") or "")
-        return (a > 0 and (tonumber(OLD_ADDR) or 0) > 0 and a ~= tonumber(OLD_ADDR))
-            or (j ~= "" and OLD_JOB ~= "" and j ~= OLD_JOB)
-    end, 3600, "old world left")
-elseif okLoad and loaded ~= false then
-    loadNow("fresh world immediate")
+    waitThenLoad("old world left", true, 60)
 else
-    waitUntil(function()
-        local ok2, l2 = pcall(function() return game:IsLoaded() end)
-        return ok2 and l2 ~= false
-    end, 900, "fresh world loaded")
+    waitThenLoad("fresh world", false)
 end
 ]==]
     queue_on_teleport(header .. body)
