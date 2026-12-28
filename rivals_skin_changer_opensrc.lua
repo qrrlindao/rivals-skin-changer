@@ -3230,10 +3230,11 @@ function Cos.watchLoop()
             CosWatch.lastErr = err
             log("watch: %s", tostring(err))
         end
+        local prevWatchAt = S.watchAt
         S.watchAt = os.clock()
         -- Post-mortem trail: if the client ever hangs mid-round, trace.txt (written by this
         -- loop, which does not do the heavy scans) shows the phase the tick last reached and
-        -- how long ago the tick / watcher ran.
+        -- how long ago the tick / watcher ran. watchAge = gap since the previous iteration.
         if S.watchAt - (S.traceAt or 0) >= 2 then
             S.traceAt = S.watchAt
             pcall(writefile, CFG.dir .. "/trace.txt", string.format(
@@ -3241,7 +3242,7 @@ function Cos.watchLoop()
                 S.watchAt, tostring(S.phase),
                 S.watchAt - (tonumber(S.tickAt) or 0),
                 tostring(S.watchPhase),
-                S.watchAt - (tonumber(S.watchAt) or 0),
+                prevWatchAt and (S.watchAt - prevWatchAt) or 0,
                 tostring(S.watch), tostring(S.inTick), #S.log, tostring(S.log[#S.log] or "")))
         end
         S.watchPhase = "watch:wait"
@@ -7516,10 +7517,11 @@ local function uiLoop()
     local okc, conn = pcall(function()
         return game:GetService("RunService").Heartbeat:Connect(function()
             if not S.running or S.dead then
-                local c = uiConn
+                -- Never Disconnect inside our own Heartbeat callback: Matcha frees the
+                -- signal slot mid-dispatch and the LuaVM dies right after. stop()/finalize()
+                -- disconnect S.uiConn from outside; here we just go quiet.
+                if S.uiConn == uiConn then S.uiConn = nil end
                 uiConn = nil
-                if S.uiConn == c then S.uiConn = nil end
-                if c then pcall(function() c:Disconnect() end) end
                 return
             end
             -- Heartbeat fires every rendered frame. Draw at full frame rate while the menu
@@ -7711,6 +7713,10 @@ end)
 --     dropped IsLoaded for the same reason.
 --   * No task.wait and no task.spawn. Matcha's task.wait can strand a thread forever.
 --   * All waiting is done on RunService.Heartbeat callbacks; nothing blocks.
+--   * NEVER Disconnect a Heartbeat connection from inside its own callback. Matcha
+--     frees the signal slot around the dispatch; the LuaVM dies right after the
+--     callback returns (fresh-world reloads froze at tick:parked within 0.4 s).
+--     Finished callbacks stay attached behind a boolean guard instead.
 --   * boot.txt is written FIRST, before any game access, so a wedge is easy to locate.
 pcall(function()
     if type(queue_on_teleport) ~= "function" then return end
@@ -7781,15 +7787,16 @@ local function scheduleRetry(why)
     local rs = heartbeat()
     if not rs then return end
     local n = 0
-    local conn = nil
+    local fired = false
     pcall(function()
-        conn = rs.Heartbeat:Connect(function()
+        rs.Heartbeat:Connect(function()
+            if fired then return end
             n += 1
             if n >= 240 then
-                if conn then pcall(function() conn:Disconnect() end) end
-                conn = nil
-                -- Off the Heartbeat callback: never run the script chunk inside a
-                -- Matcha engine-callback dispatch (see waitThenLoad note).
+                fired = true
+                -- Never Disconnect a Heartbeat connection from inside its own callback:
+                -- Matcha frees the signal slot around the dispatch and the LuaVM dies as
+                -- soon as the callback returns. Leaving it attached with a guard is safe.
                 pcall(task.spawn, function()
                     local ok, e = pcall(loadNow, why .. " retry#" .. tostring(attempts + 1))
                     if not ok then boot("retry call error: " .. tostring(e)) end
@@ -7871,15 +7878,15 @@ local function waitThenLoad(label, waitLeave, maxLeaveSeconds)
             end
             if leftAt and n >= leftFrame + 40 and (now - leftAt) >= 2.5 then
                 finished = true
-                if conn then pcall(function() conn:Disconnect() end) end
-                conn = nil
+                -- Do NOT Disconnect this connection from inside its own callback. That was
+                -- the 1v1 killer: every fresh-world reload where the handler disconnected
+                -- itself mid-dispatch left the Matcha LuaVM dead (~0.4 s after the load,
+                -- trace.txt frozen at tick:parked, zero logs). Leaving it attached with the
+                -- `finished` guard above costs one early-return per frame and survives
+                -- (verified in a live 1v1: ui frames, tick, watch, watchdog all alive).
                 boot(label .. " after " .. tostring(n) .. " frame(s), settle " .. string.format("%.2f", now - leftAt) .. "s")
-                -- Never run the 330 KB chunk inside this Heartbeat callback. Every
-                -- teleport reload where loadNow ran in the callback ended with the Matcha
-                -- LuaVM dead within 0.4 s (trace.txt frozen at tick:parked) and the client
-                -- gone ~7 s later; an in-place test of the same chunk from a plain exec
-                -- context ran fine. Hand it to its own task thread instead; the working
-                -- competitor loader loads its chunk from a task.spawn thread too.
+                -- Hand the 330 KB chunk to its own task thread instead of running it in
+                -- the callback body.
                 local spawned, serr = pcall(task.spawn, function()
                     local ok2, e2 = pcall(loadNow, label)
                     if not ok2 then boot("load call error: " .. tostring(e2)) end
