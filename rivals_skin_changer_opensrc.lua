@@ -23,6 +23,12 @@ local CFG = {
     -- the teleport. 6 s of a stable asset/viewmodels root plus the per-write world guards is
     -- the same protection without the long stall.
     writeHold = 6,
+    -- Seconds the freshly loaded instance stays parked before its first client/memory read.
+    -- The queued teleport reload fires ~2.5 s after the join while Roblox is still loading
+    -- the server, and the first tick walked the asset tree that early (18:43:10 freeze: last
+    -- log was "module-loaded field not found", tick wedged inside Core.scan). The boot gate
+    -- also waits for a live character before the scan; writeHold then counts from there.
+    bootHold = 6,
     -- Off by default after the 2026-12-27 freeze: swapping hash-node values inside the game's
     -- live Lua definition tables (Defs.pair) leaves the client Lua thread spinning inside
     -- CorePackages (LuauForgeChunks, "run for over 20 seconds" then hang-timeout kill), and
@@ -750,8 +756,12 @@ local function ru32slow(a)
 end
 
 -- Matcha's memory_read has no "uint": "int" is the signed 32-bit type, so normalize it back to 0..2^32-1.
+-- The probe is deferred until tick()'s boot gate opens so a freshly loaded chunk performs
+-- zero memory traffic while the client may still be switching servers.
 local FAST32 = false
-do
+local function probeFast32()
+    if S.fast32Probed then return FAST32 end
+    S.fast32Probed = true
     local dm = game.Address or 0
     if dm > 0x10000 then
         local same, nonzero = true, false
@@ -769,6 +779,7 @@ do
     end
     S.fast32 = FAST32
     log("fast 32-bit reads: %s", tostring(FAST32))
+    return FAST32
 end
 
 local function ru32(a)
@@ -4527,11 +4538,50 @@ local function worldQuiet(now)
     return true, 0
 end
 
+-- Boot gate: a fresh instance (manual load or queued teleport reload) touches nothing in
+-- the client or memory until CFG.bootHold has passed AND the local player has a live
+-- character in the server. Core.scan was where the 18:43:10 freeze stopped: the reloaded
+-- chunk loaded ~2.5 s after the join and its first tick reached Core.scan() before the
+-- client had finished loading the new server.
+local function bootReady()
+    local ok, ready = pcall(function()
+        local lp = Players.LocalPlayer
+        if not lp then return false end
+        local ch = lp.Character
+        if not ch or not ch.Parent then return false end
+        local hrp = ch:FindFirstChild("HumanoidRootPart")
+        local hum = ch:FindFirstChildOfClass("Humanoid")
+        if not hrp or not hum or (hum.Health or 0) <= 0 then return false end
+        return true
+    end)
+    return ok and ready == true
+end
+
 local function tick()
     S.phase = "tick:start"
     if S.parkUntil then
         if os.clock() < S.parkUntil then return end
         S.parkUntil = nil
+    end
+    if not S.bootGateDone then
+        local bootNow = os.clock()
+        if S.bootUntil == nil then
+            S.bootAt = bootNow
+            S.bootUntil = bootNow + CFG.bootHold
+        end
+        if bootNow < S.bootUntil then
+            S.phase = "tick:boot"
+            S.parkUntil = S.bootUntil
+            return
+        end
+        if not bootReady() then
+            S.phase = "tick:boot-wait"
+            setStatus(true, "waiting for your character to spawn...")
+            return
+        end
+        S.bootGateDone = true
+        probeFast32()
+        log("boot gate open %.1fs after boot", bootNow - (S.bootAt or bootNow))
     end
     local work = S.queue
     S.queue = {}
@@ -4577,10 +4627,13 @@ local function tick()
             -- Freeze fix: the tick that detects the new world used to resolve the asset
             -- root and run Core.scan right there, while Roblox was still loading the
             -- server. Bridge reads during that window wedged the VM (18:03:33, 18:18:04
-            -- traces both stop the instant the new world was touched). Park everything
-            -- for writeHold seconds; the queued loader takes over or we resume settled.
-            S.parkUntil = os.clock() + CFG.writeHold
-            log("new game world: parked %ds while the client settles", CFG.writeHold)
+            -- traces both stop the instant the new world was touched). Re-arm the boot
+            -- gate and park everything until the hold passes and a character exists.
+            S.bootAt = os.clock()
+            S.bootUntil = S.bootAt + CFG.bootHold
+            S.bootGateDone = false
+            S.parkUntil = S.bootUntil
+            log("new game world: parked %ds while the client settles", CFG.bootHold)
             return
         end
         S.world, S.job, S.place = dm, job, place
@@ -7555,6 +7608,13 @@ task.spawn(function()
     loadCos()
     loadCosState()
     pcall(X.loadAll)
+    -- Boot hold: arm the gate before the loop touches the client. tick() stays parked on
+    -- the clock alone until CFG.bootHold has passed AND a live character exists, then runs
+    -- the FAST32 memory probe and the first Core.scan. Nothing reads memory before that.
+    S.bootAt = os.clock()
+    S.bootUntil = S.bootAt + CFG.bootHold
+    S.bootGateDone = false
+    S.parkUntil = S.bootUntil
     -- Ordinary loop: tickYield is plain task.wait, no Heartbeat resume and no parked
     -- coroutine. A teleport tears the whole VM down cleanly.
     while S.running and not S.stopReq do
@@ -7804,7 +7864,7 @@ local function waitThenLoad(label, waitLeave, maxLeaveSeconds)
                     boot(label .. ": world did not change after " .. tostring(maxLeaveSeconds) .. "s")
                 end
             end
-            if leftAt and n >= leftFrame + 30 and (now - leftAt) >= 2.0 then
+            if leftAt and n >= leftFrame + 40 and (now - leftAt) >= 2.5 then
                 finished = true
                 if conn then pcall(function() conn:Disconnect() end) end
                 conn = nil
